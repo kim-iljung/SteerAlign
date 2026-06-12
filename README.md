@@ -1,103 +1,151 @@
-# SteerAlign Single-Example Inference
+# SteerAlign
 
-This repository contains a minimal SteerAlign inference example. It keeps the core model and sampler code, plus one small DISCO highlight case, but removes benchmark runners, logs, datasets, notebooks, and paper-analysis scripts.
+Minimal SteerAlign inference repository with the core model/sampler, one trained checkpoint, and one DISCO highlight example.
 
-Input:
+This repository is intentionally small: it includes the files needed to run a single ligand-alignment example, while excluding full benchmark datasets, large generated outputs, notebooks, and analysis logs.
 
-- `query.sdf`: query ligand to generate/align
-- `reference.sdf`: template/reference ligand in the target binding-mode frame
-- `receptor.pdb`: receptor or pocket in the same coordinate frame as `reference.sdf`
-- `checkpoints/steeralign_1370.pt`: trained SteerAlign checkpoint for the example
+## Included
 
-## Install
+- `steeralign_single.py`: single-example SteerAlign inference runner.
+- `train_cosine.py`: single-GPU training/fine-tuning script.
+- `models/`: SteerAlign/DiffAlign model and sampler implementation.
+- `utils/`: chemistry and Gaussian-overlap helper code used by the sampler.
+- `pocket_crop.py`, `receptor_pdb.py`: receptor loading and pocket-cropping utilities.
+- `checkpoints/steeralign_1370.pt`: trained checkpoint used by the example.
+- `examples/disco_highlight/`: DISCO example inputs from the `HS90A/3B24` highlight case.
+
+## Installation
 
 ```bash
 conda env create -f environment.yml
 conda activate steeralign
 ```
 
-The full guided sampler uses these PyTorch guidance packages, installed from GitHub by `environment.yml`:
+`environment.yml` installs the guidance packages directly from GitHub:
 
-- `uff_torch` from `https://github.com/kim-iljung/UFF_PyTorch.git`
-- `vinasf_torch` from `https://github.com/kim-iljung/VinaSF_PyTorch.git`
+- `UFF_PyTorch`: `https://github.com/kim-iljung/UFF_PyTorch.git`
+- `VinaSF_PyTorch`: `https://github.com/kim-iljung/VinaSF_PyTorch.git`
 
-If those modules are not installed, run with `--uff-guidance-scale 0 --vina-guidance-scale 0`.
-
-## DISCO Highlight Example
-
-The checked-in example is from the saved highlight montage case `HS90A/3B24`.
-
-- Query ligand: `examples/disco_highlight/query_3B24_ChI.sdf`
-- Template ligand: `examples/disco_highlight/template_4YKY_ChI.sdf`
-- Template protein: `examples/disco_highlight/template_4YKY_PRO.pdb`
-- Original reference result: Vina-selected Top-1 RMSD was about `1.33 A` for `bio5_default`, seed 1.
-
-Run from the repository root:
+If those optional guidance packages are unavailable, inference can still be run without UFF/VinaSF guidance by setting:
 
 ```bash
-python steeralign_single.py \
-  --query examples/disco_highlight/query_3B24_ChI.sdf \
-  --reference examples/disco_highlight/template_4YKY_ChI.sdf \
-  --receptor examples/disco_highlight/template_4YKY_PRO.pdb \
-  --ground-truth examples/disco_highlight/query_3B24_ChI.sdf \
-  --checkpoint checkpoints/steeralign_1370.pt \
-  --num-samples 20 \
-  --out-dir aligned_output/hs90a_3b24
+--uff-guidance-scale 0 --vina-guidance-scale 0
 ```
 
-Or use the root wrapper script:
+## Training Data
+
+The training data is distributed separately as `train_data.pkl`:
+
+```text
+https://drive.google.com/file/d/1I2tNLJV9kDrTnXoDbQFFXNFshGZ2GvsO/view?usp=sharing
+```
+
+Place the downloaded file at:
+
+```text
+data/train_data.pkl
+```
+
+The training data is not committed to Git because it is a dataset artifact. The included checkpoint is enough to run the example below.
+
+## Training / Fine-tuning
+
+After downloading `train_data.pkl` to `data/train_data.pkl`, run:
+
+```bash
+python train.py \
+  --data-path data/train_data.pkl \
+  --checkpoint checkpoints/steeralign_1370.pt \
+  --save-dir checkpoints/train_runs \
+  --iter-num 100
+```
+
+The training script reads paired query/template ligand graphs from the pickle file and expects each record to contain:
+
+```text
+atom_type, edge_index, edge_type, pos
+atom_type_r, edge_index_r, edge_type_r, pos_r
+```
+
+It saves regular and EMA checkpoints under `checkpoints/train_runs/`. Those generated checkpoints are ignored by Git; only `checkpoints/steeralign_1370.pt` is committed.
+
+For a quick loader smoke test on a small subset:
+
+```bash
+python train_cosine.py \
+  --data-path data/train_data.pkl \
+  --checkpoint checkpoints/steeralign_1370.pt \
+  --save-dir checkpoints/train_runs \
+  --iter-num 1 \
+  --max-items 64 \
+  --batch-size 8
+```
+
+## Quick Start
+
+Run the checked-in DISCO highlight example:
 
 ```bash
 ./run_example.sh
 ```
 
-The `--ground-truth` argument is only used to annotate generated poses with `RMSD_to_GroundTruth`; SteerAlign does not use it during sampling.
+The script uses:
 
-## Custom Run
+- Query ligand: `examples/disco_highlight/query_3B24_ChI.sdf`
+- Template ligand: `examples/disco_highlight/template_4YKY_ChI.sdf`
+- Template protein: `examples/disco_highlight/template_4YKY_PRO.pdb`
+- Checkpoint: `checkpoints/steeralign_1370.pt`
 
-Full SteerAlign-style guided sampling:
+The original reference run for this case had Vina-selected Top-1 RMSD of about `1.33 A` for `bio5_default`, seed 1.
 
-```bash
-python steeralign_single.py \
-  --query path/to/query.sdf \
-  --reference path/to/reference.sdf \
-  --receptor path/to/receptor.pdb \
-  --ground-truth path/to/query_crystal_pose.sdf \
-  --checkpoint checkpoints/steeralign_1370.pt \
-  --num-samples 20 \
-  --out-dir aligned_output
+Outputs are written to:
+
+```text
+aligned_output/hs90a_3b24/
 ```
-
-Unguided fallback when optional guidance modules are unavailable:
-
-```bash
-python steeralign_single.py \
-  --query path/to/query.sdf \
-  --reference path/to/reference.sdf \
-  --receptor path/to/receptor.pdb \
-  --checkpoint checkpoints/steeralign_1370.pt \
-  --vina-guidance-scale 0 \
-  --uff-guidance-scale 0
-```
-
-Outputs:
-
-- `aligned_output/steeralign_poses.sdf`
-- `aligned_output/reference.sdf`
-- `aligned_output/receptor.pdb`
-- `aligned_output/view_alignment.pml`
 
 Open the result in PyMOL:
 
 ```bash
-pymol aligned_output/view_alignment.pml
+pymol aligned_output/hs90a_3b24/view_alignment.pml
 ```
 
-## Repository Layout
+## Custom Inference
 
-- `steeralign_single.py`: minimal one-query inference runner.
-- `checkpoints/steeralign_1370.pt`: example checkpoint.
-- `models/`: SteerAlign/DiffAlign model and sampler implementation.
-- `utils/`: chemistry and geometry helpers used by the sampler.
-- `pocket_crop.py`, `receptor_pdb.py`: receptor loading and pocket cropping utilities.
-- `examples/`: placeholder for local input files.
+```bash
+python steeralign_single.py \
+  --query path/to/query.sdf \
+  --reference path/to/template_ligand.sdf \
+  --receptor path/to/template_protein.pdb \
+  --checkpoint checkpoints/steeralign_1370.pt \
+  --num-samples 20 \
+  --out-dir aligned_output/custom_case
+```
+
+If you have the query crystal pose and want RMSD annotations in the generated SDF:
+
+```bash
+python steeralign_single.py \
+  --query path/to/query.sdf \
+  --reference path/to/template_ligand.sdf \
+  --receptor path/to/template_protein.pdb \
+  --ground-truth path/to/query_crystal_pose.sdf \
+  --checkpoint checkpoints/steeralign_1370.pt \
+  --num-samples 20 \
+  --out-dir aligned_output/custom_case
+```
+
+The `--ground-truth` file is used only for reporting `RMSD_to_GroundTruth`; it is not used by the sampler.
+
+## Main Outputs
+
+- `steeralign_poses.sdf`: generated query poses.
+- `reference.sdf`: copied template ligand.
+- `receptor.pdb`: copied template protein.
+- `view_alignment.pml`: PyMOL visualization script.
+
+## Notes
+
+- Generated outputs are ignored by Git under `aligned_output/`.
+- Local datasets should go under `data/`.
+- Arbitrary `.sdf`, `.pdb`, and `.pt` files are ignored by default, except for the checked-in DISCO example and `checkpoints/steeralign_1370.pt`.
