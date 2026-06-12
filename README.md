@@ -7,12 +7,22 @@ This repository is intentionally small: it includes the files needed to run a si
 ## Included
 
 - `steeralign_single.py`: single-example SteerAlign inference runner.
-- `train_cosine.py`: single-GPU training/fine-tuning script.
+- `train.py`: single-GPU training/fine-tuning script.
 - `models/`: SteerAlign/DiffAlign model and sampler implementation.
 - `utils/`: chemistry and Gaussian-overlap helper code used by the sampler.
 - `pocket_crop.py`, `receptor_pdb.py`: receptor loading and pocket-cropping utilities.
 - `checkpoints/steeralign_1370.pt`: trained checkpoint used by the example.
 - `examples/disco_highlight/`: DISCO example inputs from the `HS90A/3B24` highlight case.
+
+## Method Overview
+
+SteerAlign is a pocket-guided diffusion method for flexible molecular alignment. Given a query ligand, a template ligand, and a protein pocket in the template frame, it generates query conformations and poses that preserve the reference binding mode while reducing pocket clashes.
+
+The learned denoiser is a ligand-only conditional prior: it models query coordinates conditioned on the template ligand graph and coordinates, without using receptor atoms during training. The network is E(3)-equivariant and predicts coordinate residuals with an intra-graph EGNN, a query-template cross-graph attention aligner, and a second EGNN refinement stage. Optional self-conditioning feeds previous denoising predictions back through invariant node, edge, and coordinate-gate features.
+
+Pocket information is introduced at inference time by plug-and-play steering. Reverse diffusion starts from a topology-aware harmonic prior, then applies differentiable energy gradients from UFF and VinaSF to the reconstructed clean-coordinate estimate. Multiple candidate poses are generated and re-ranked with VinaSF to select the Top-1 pose.
+
+This repository is intended for template-guided hit expansion, lead optimization, and scaffold hopping cases where a high-quality co-crystal template ligand is available. It is not designed as a blind docking workflow without a reference pose.
 
 ## Installation
 
@@ -72,7 +82,7 @@ It saves regular and EMA checkpoints under `checkpoints/train_runs/`. Those gene
 For a quick loader smoke test on a small subset:
 
 ```bash
-python train_cosine.py \
+python train.py \
   --data-path data/train_data.pkl \
   --checkpoint checkpoints/steeralign_1370.pt \
   --save-dir checkpoints/train_runs \
@@ -143,6 +153,20 @@ The `--ground-truth` file is used only for reporting `RMSD_to_GroundTruth`; it i
 - `reference.sdf`: copied template ligand.
 - `receptor.pdb`: copied template protein.
 - `view_alignment.pml`: PyMOL visualization script.
+
+## Citation
+
+If you use SteerAlign, please cite:
+
+```bibtex
+@article{kim2026steeralign,
+  title   = {SteerAlign: Pocket-Guided Diffusion for Flexible Molecular Alignment},
+  author  = {Kim, Iljung and Cho, Yujin and Noh, Yung-Kyun and Joo, Keehyoung},
+  journal = {Under review},
+  year    = {2026},
+  note    = {Manuscript under review}
+}
+```
 
 ## Notes
 
