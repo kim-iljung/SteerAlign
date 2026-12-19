@@ -109,6 +109,10 @@ python -m unittest discover -s tests -v
 
 The CPU tests cover both checkpoint formats, pose selection, pocket-frame RMSD and the complete 20-pose example.
 
+## License
+
+The [MIT License](LICENSE) applies to both the SteerAlign source code and the trained model weights distributed with this repository, including [steeralign_250.pt](checkpoints/steeralign_250.pt).
+
 ## Citation
 
 If you use SteerAlign, please cite:
