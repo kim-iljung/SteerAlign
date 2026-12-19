@@ -17,5 +17,6 @@ python "$REPO_ROOT/steeralign_single.py" \
   --receptor "$EXAMPLE_DIR/template_4YKY_PRO.pdb" \
   --ground-truth "$EXAMPLE_DIR/query_3B24_ChI.sdf" \
   --checkpoint "$CHECKPOINT" \
+  --guidance-order "${GUIDANCE_ORDER:-vina_tani_uff}" \
   --num-samples "${NUM_SAMPLES:-20}" \
   --out-dir "${OUT_DIR:-$REPO_ROOT/aligned_output/hs90a_3b24}"

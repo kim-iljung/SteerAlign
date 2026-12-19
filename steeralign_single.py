@@ -56,10 +56,16 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--vina-guidance-scale", type=float, default=0.1)
     parser.add_argument("--vina-inner-steps", type=int, default=8)
-    parser.add_argument("--vina-update-mode", choices=["se3_torsion", "cartesian"], default="se3_torsion")
+    parser.add_argument(
+        "--vina-update-mode", choices=["se3_torsion", "cartesian"], default="se3_torsion",
+        help="VinaSF update in either order (default: rigid motion and torsions).",
+    )
     parser.add_argument("--uff-guidance-scale", type=float, default=0.01)
     parser.add_argument("--uff-inner-steps", type=int, default=16)
-    parser.add_argument("--guidance-order", choices=["vina_tani_uff", "uff_vina"], default="vina_tani_uff")
+    parser.add_argument(
+        "--guidance-order", choices=["vina_tani_uff", "uff_vina"], default="vina_tani_uff",
+        help="Apply VinaSF before UFF (default) or after UFF (uff_vina) at each reverse step.",
+    )
 
     parser.add_argument("--use-self-condition", type=int, choices=[0, 1], default=0)
     parser.add_argument("--self-condition-use-steered-x0", type=int, choices=[0, 1], default=1)
@@ -291,9 +297,12 @@ def main() -> None:
         mol.SetProp("Checkpoint", str(args.checkpoint))
         mol.SetProp("Prediction_Target", info["prediction_target"])
         mol.SetIntProp("Generation_Seed", args.seed)
+        mol.SetProp("Guidance_Order", args.guidance_order)
         mol.SetProp("Vina_Guidance_Scale", f"{args.vina_guidance_scale:.6f}")
+        mol.SetIntProp("Vina_Inner_Steps", args.vina_inner_steps)
         mol.SetProp("Vina_Update_Mode", args.vina_update_mode)
         mol.SetProp("UFF_Guidance_Scale", f"{args.uff_guidance_scale:.6f}")
+        mol.SetIntProp("UFF_Inner_Steps", args.uff_inner_steps)
         mol.SetIntProp("Use_Self_Condition", args.use_self_condition)
         mol.SetIntProp("Use_Harmonic_Prior", args.use_harmonic_prior)
         try:

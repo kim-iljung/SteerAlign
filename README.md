@@ -66,9 +66,17 @@ The ligand-only denoiser uses intra-graph EGNN layers, query–template cross-at
 | Inference self-conditioning | Off |
 | Noise temperature | 0.5 |
 | VinaSF update | SE(3) and torsions, scale 0.1, 8 inner steps |
-| UFF update | Ligand and pocket, scale 0.01, 16 inner steps |
+| UFF update | Ligand Cartesian coordinates, fixed pocket, scale 0.01, 16 inner steps |
 
-The sampler applies VinaSF then UFF at each step. See `python steeralign_single.py --help` for overrides. Use `--vina-update-mode cartesian` with `--guidance-order uff_vina`.
+At each reverse step, the sampler applies VinaSF first and UFF second by default. To run UFF first, pass `--guidance-order uff_vina` to `steeralign_single.py` or run the example with a separate output directory.
+
+```bash
+GUIDANCE_ORDER=uff_vina OUT_DIR=aligned_output/uff_vina ./run_example.sh
+```
+
+Both orders use SE(3) rigid motion and torsions for VinaSF and Cartesian updates for UFF. Reversing the order preserves the scales and update counts above. The output SDF records the order and VinaSF mode in `Guidance_Order` and `Vina_Update_Mode`.
+
+To use Cartesian VinaSF updates in either order, set `--vina-update-mode cartesian`. For direct Python calls, the standard sequential sampler now defaults to `se3_torsion` in both orders. Advanced schedules and Tanimoto guidance still require Cartesian VinaSF updates.
 
 The default [steeralign_250.pt](checkpoints/steeralign_250.pt) contains the raw weights after 499,500 optimizer steps on the ECFP4 ≤ 0.4 training split. Its SHA-256 is `83c5e5fc1585bc93c6f5896ec8f039fb938c8bf8b068ecaa07c81a3ae9bd1bd1`. The loader uses the stored model settings and prediction target. It treats untagged legacy weights as delta models. Passing an alternative checkpoint keeps the current sampling settings.
 
@@ -107,7 +115,7 @@ The training directory contains raw and EMA weights (`final.pt` and `ema/final.p
 python -m unittest discover -s tests -v
 ```
 
-The CPU tests cover both checkpoint formats, pose selection, pocket-frame RMSD and the complete 20-pose example.
+The CPU tests cover both checkpoint formats, both guidance orders and VinaSF update modes, pose selection, pocket-frame RMSD and the complete 20-pose example.
 
 ## License
 

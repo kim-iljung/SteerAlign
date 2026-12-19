@@ -1686,7 +1686,7 @@ class DiffAlign(nn.Module):
         vina_inner_steps: int = 1,
         vina_clamp: float = 1.0,
         vina_perm_qb2rd=None,                 # (Nq,) permutation
-        vina_update_mode: str = "cartesian",  # isolated geometry pilot; default path unchanged
+        vina_update_mode: Optional[str] = None,
         # ---- Shape/Color Gaussian-overlap Tanimoto 옵션 ----
         shape_tani_guidance_scale: float = 0.0,
         color_tani_guidance_scale: float = 0.0,
@@ -1729,7 +1729,9 @@ class DiffAlign(nn.Module):
         2. Euler Step: x0_pred -> x_{t-1}_euler
         3. Corrector(Heun only): x_{t-1}_euler -> x0_corr
         4. Fusion: x0_fused = Mix(x0_pred, x0_corr)
-        5. Physics Guidance: x0_fused -> Optimize via Vina/ShapeColor/UFF -> x0_star
+        5. Physics guidance: apply VinaSF before or after UFF to x0_fused.
+           Both sequential orders default to SE(3) + torsion for VinaSF.
+           Advanced schedules and Tanimoto retain their Cartesian default.
         6. Final Transition:
            - ddpm: Compute μ(x_t, x0_star) -> x_{t-1}
            - vpsde: Reverse VP SDE Euler-Maruyama step using score(x_t | x0_star)
@@ -1749,9 +1751,9 @@ class DiffAlign(nn.Module):
         if uff_update_mode == "armijo" and float(uff_inner_step_momentum) != 0.0:
             raise ValueError("Armijo UFF requires zero momentum; use legacy for the historical update")
         self._last_uff_optimizer_trace = []
-        vina_update_mode = str(vina_update_mode).lower().strip()
-        if vina_update_mode not in {"cartesian", "se3_torsion"}:
-            raise ValueError("vina_update_mode must be cartesian or se3_torsion")
+        guidance_order = str(guidance_order).lower().strip()
+        if guidance_order not in {"vina_tani_uff", "uff_vina"}:
+            raise ValueError("guidance_order must be 'vina_tani_uff' or 'uff_vina'")
         self._last_vina_optimizer_trace = []
         self._last_vina_torsion_plan = None
         qb = query_batch.to(device)
@@ -1770,13 +1772,19 @@ class DiffAlign(nn.Module):
                              or progress_end != 1.0 or bool(guidance_ramp))
         if uff_update_mode == "armijo" and advanced_guidance and uff_guidance_scale > 0.0:
             raise ValueError("Armijo pilot supports default sequential guidance only")
-        if advanced_guidance and (shape_tani_guidance_scale > 0.0 or color_tani_guidance_scale > 0.0):
+        use_tanimoto = shape_tani_guidance_scale > 0.0 or color_tani_guidance_scale > 0.0
+        if advanced_guidance and use_tanimoto:
             raise ValueError("Advanced steering supports VinaSF/UFF only; Tanimoto requires the default sequential path")
+        if vina_update_mode is None:
+            vina_update_mode = "cartesian" if advanced_guidance or use_tanimoto else "se3_torsion"
+        vina_update_mode = str(vina_update_mode).lower().strip()
+        if vina_update_mode not in {"cartesian", "se3_torsion"}:
+            raise ValueError("vina_update_mode must be cartesian or se3_torsion")
         if vina_update_mode == "se3_torsion":
-            if advanced_guidance or guidance_order != "vina_tani_uff":
-                raise ValueError("SE3/torsion Vina pilot requires default sequential Vina-before-UFF")
-            if shape_tani_guidance_scale > 0.0 or color_tani_guidance_scale > 0.0:
-                raise ValueError("SE3/torsion Vina pilot excludes Tanimoto experts")
+            if advanced_guidance:
+                raise ValueError("SE(3) + torsion VinaSF requires standard sequential guidance")
+            if use_tanimoto:
+                raise ValueError("SE(3) + torsion VinaSF does not support Tanimoto guidance")
 
         if transition_mode not in ("ddpm", "vpsde"):
             raise ValueError(f"Unknown transition_mode: {transition_mode}")
@@ -1872,10 +1880,6 @@ class DiffAlign(nn.Module):
         # ---------- Shape/Color Tanimoto 세팅 ----------
         use_shape_tani = (shape_tani_guidance_scale > 0.0)
         use_color_tani = (color_tani_guidance_scale > 0.0)
-        use_tanimoto = use_shape_tani or use_color_tani
-        guidance_order = str(guidance_order).lower().strip()
-        if guidance_order not in {"vina_tani_uff", "uff_vina"}:
-            raise ValueError("guidance_order must be 'vina_tani_uff' or 'uff_vina'")
         if use_tanimoto:
             r_counts = rb.ptr[1:] - rb.ptr[:-1]
             if r_counts.numel() == 0:
@@ -1998,6 +2002,7 @@ class DiffAlign(nn.Module):
         # Counts refer to batched force evaluations, not individual poses or
         # denoiser forwards. A force call evaluates every candidate in parallel.
         steering_metadata = dict(
+            guidance_order=guidance_order, vina_update_mode=vina_update_mode,
             strategy=steering_strategy, progress_start=progress_start,
             progress_end=progress_end, ramp=bool(guidance_ramp),
             progress_definition="(initial_reverse_t - t) / max(1, initial_reverse_t)",
@@ -2006,11 +2011,46 @@ class DiffAlign(nn.Module):
             requested_uff_inner_steps=int(uff_inner_steps),
             vina_gradient_evaluations=0, uff_gradient_evaluations=0,
             uff_candidate_refreshes=0, active_reverse_steps=[], per_step=[],
-            force_clamp="each expert elementwise; projected Vina uniformly bounded per pose; normalized forces re-clamped",
+            force_clamp=("Cartesian UFF componentwise; SE(3) and torsion VinaSF bounded per pose"
+                         if vina_update_mode == "se3_torsion" else
+                         "each expert elementwise; projected Vina uniformly bounded per pose; normalized forces re-clamped"),
             pcgrad_rule="project conflicting Vina force orthogonal to UFF per pose, uniformly bound Vina, preserve UFF",
             norm_balanced_rule="per-pose expert RMS normalization then original elementwise clamp",
         )
         self._last_steering_metadata = steering_metadata
+
+        def sequential_vina(coordinates, reverse_t):
+            """Run the same VinaSF updates on either side of the UFF block."""
+            coords = coordinates.reshape(B, Nq, 3).contiguous().detach().clone()
+            for iteration in range(max(1, int(vina_inner_steps))):
+                # The scorer and the torsion plan both use RDKit atom order.
+                coords_in = coords[:, vina_perm_qb2rd, :] if vina_perm_qb2rd is not None else coords.clone()
+                with torch.enable_grad():
+                    _, grad = vina_model.score_and_gradient(coords_in)
+                if not isinstance(grad, torch.Tensor):
+                    grad = torch.as_tensor(grad, device=device, dtype=coords_in.dtype)
+                if grad.ndim == 2:
+                    grad = grad.unsqueeze(0)
+
+                if vina_update_mode == "se3_torsion":
+                    updated, info = se3_torsion_vina_update(
+                        coords_in, grad, vina_torsion_plan, float(vina_guidance_scale), trace=True)
+                    info.update(reverse_t=int(reverse_t), inner_iteration=iteration)
+                    self._last_vina_optimizer_trace.append(info)
+                else:
+                    force = (-grad).detach().clamp_(-vina_clamp, vina_clamp)
+                    updated = (coords_in + vina_guidance_scale * force).detach()
+
+                if debug_log:
+                    forces_v = (updated - coords_in) / float(vina_guidance_scale)
+                if vina_perm_qb2rd is None:
+                    coords = updated
+                else:
+                    coords[:, vina_perm_qb2rd, :] = updated
+
+            if debug_log:
+                print(f"[Vina] t={reverse_t} ForceNorm={forces_v.norm(dim=-1).mean():.3f}")
+            return coords.reshape(B * Nq, 3)
 
         def extended_steering(coordinates, multiplier):
             """Explicit expert budgets, reusing the original force definitions.
@@ -2304,60 +2344,11 @@ class DiffAlign(nn.Module):
                             uff_energy_step = uff_model(torch.cat([
                                 x0_star.reshape(B, Nq, 3), pocket_coords_fixed], dim=1)).reshape(-1).detach()
             else:
-                # 5-1) Vina Steering
-                if (
-                    use_vina
-                    and guidance_order != "uff_vina"
-                    and (t / max(1, T - 1)) >= uff_start_ratio
-                    and gate_t > 0.0
-                ):
-                    coords_q0_v = x0_star.reshape(B, Nq, 3).contiguous().detach()
-                    coords_q_v = coords_q0_v.clone()
-
-                    inner_v = max(1, int(vina_inner_steps))
-                    # step_v = (float(vina_guidance_scale) * gate_t) / float(inner_v)
-
-                    for vina_inner_iteration in range(inner_v):
-                        coords_req = coords_q_v.clone()
-                        coords_in = coords_req[:, vina_perm_qb2rd, :] if vina_perm_qb2rd is not None else coords_req
-                    
-                        with torch.enable_grad():
-                            score, grad = vina_model.score_and_gradient(coords_in)
-
-                        if not isinstance(grad, torch.Tensor):
-                            grad = torch.as_tensor(grad, device=device, dtype=coords_in.dtype)
-                        if grad.ndim == 2: grad = grad.unsqueeze(0)
-
-                        if vina_perm_qb2rd is not None:
-                            grad_q_v = torch.zeros_like(coords_req)
-                            grad_q_v[:, vina_perm_qb2rd, :] = grad
-                        else:
-                            grad_q_v = grad
-
-                        if vina_update_mode == "se3_torsion":
-                            updated_rdkit, vina_info = se3_torsion_vina_update(
-                                coords_in, grad, vina_torsion_plan, float(vina_guidance_scale), trace=True)
-                            if vina_perm_qb2rd is not None:
-                                coords_q_v = coords_req.clone()
-                                coords_q_v[:, vina_perm_qb2rd, :] = updated_rdkit
-                            else:
-                                coords_q_v = updated_rdkit
-                            vina_info.update(reverse_t=int(t), inner_iteration=vina_inner_iteration)
-                            self._last_vina_optimizer_trace.append(vina_info)
-                            if debug_log:
-                                forces_v = (coords_q_v-coords_req)/float(vina_guidance_scale)
-                        else:
-                            forces_v = (-grad_q_v).detach().clamp_(-vina_clamp, vina_clamp)
-                            coords_q_v = (coords_q_v + vina_guidance_scale * forces_v).detach()
-
-                    # Apply Vina result
-                    x0_star = coords_q_v.reshape(B * Nq, 3)
-
-                    if debug_log:
-                        print(f"[Vina] t={t} ForceNorm={forces_v.norm(dim=-1).mean():.3f}")
+                if use_vina and legacy_active and guidance_order == "vina_tani_uff":
+                    x0_star = sequential_vina(x0_star, t)
 
                 # 5-2) Shape/Color Gaussian-overlap Tanimoto Steering
-                if use_tanimoto and (t / max(1, T - 1)) >= uff_start_ratio and gate_t > 0.0:
+                if use_tanimoto and legacy_active:
                     coords_q_sc = x0_star.reshape(B, Nq, 3).contiguous().detach()
 
                     if use_shape_tani:
@@ -2404,8 +2395,8 @@ class DiffAlign(nn.Module):
 
                     x0_star = coords_q_sc.reshape(B * Nq, 3)
 
-                # 5-3) UFF Steering (마지막 단계)
-                if use_uff and (t / max(1, T - 1)) >= uff_start_ratio and gate_t > 0.0:
+                # UFF always updates ligand Cartesian coordinates with the pocket fixed.
+                if use_uff and legacy_active:
                     coords_q0 = x0_star.reshape(B, Nq, 3).contiguous().detach()
                     coords_0 = torch.cat([coords_q0, pocket_coords_fixed], dim=1)
 
@@ -2469,42 +2460,8 @@ class DiffAlign(nn.Module):
                         else:
                             print(f"[UFF Armijo] t={t} accepted={sum(i['accepted'] for i in block['iterations'])}")
 
-                # Optional order ablation: apply UFF before VinaSF.
-                if (
-                    use_vina
-                    and guidance_order == "uff_vina"
-                    and (t / max(1, T - 1)) >= uff_start_ratio
-                    and gate_t > 0.0
-                ):
-                    coords_q0_v = x0_star.reshape(B, Nq, 3).contiguous().detach()
-                    coords_q_v = coords_q0_v.clone()
-
-                    inner_v = max(1, int(vina_inner_steps))
-                    for _ in range(inner_v):
-                        coords_req = coords_q_v.clone()
-                        coords_in = coords_req[:, vina_perm_qb2rd, :] if vina_perm_qb2rd is not None else coords_req
-
-                        with torch.enable_grad():
-                            score, grad = vina_model.score_and_gradient(coords_in)
-
-                        if not isinstance(grad, torch.Tensor):
-                            grad = torch.as_tensor(grad, device=device, dtype=coords_in.dtype)
-                        if grad.ndim == 2:
-                            grad = grad.unsqueeze(0)
-
-                        if vina_perm_qb2rd is not None:
-                            grad_q_v = torch.zeros_like(coords_req)
-                            grad_q_v[:, vina_perm_qb2rd, :] = grad
-                        else:
-                            grad_q_v = grad
-
-                        forces_v = (-grad_q_v).detach().clamp_(-vina_clamp, vina_clamp)
-                        coords_q_v = (coords_q_v + vina_guidance_scale * forces_v).detach()
-
-                    x0_star = coords_q_v.reshape(B * Nq, 3)
-
-                    if debug_log:
-                        print(f"[Vina-after-UFF] t={t} ForceNorm={forces_v.norm(dim=-1).mean():.3f}")
+                if use_vina and legacy_active and guidance_order == "uff_vina":
+                    x0_star = sequential_vina(x0_star, t)
 
                 if legacy_active:
                     if use_vina:
