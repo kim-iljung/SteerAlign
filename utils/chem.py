@@ -6,11 +6,10 @@ import rdkit.Chem.Draw
 from rdkit import Chem
 from rdkit.Chem import rdDepictor as DP
 from rdkit.Chem import PeriodicTable as PT
-from rdkit.Chem import rdMolAlign as MA
+from rdkit.Chem import rdMolAlign
 from rdkit.Chem.rdchem import BondType as BT
 from rdkit.Chem.rdchem import Mol,GetPeriodicTable
 from rdkit.Chem.Draw import rdMolDraw2D as MD2
-from rdkit.Chem.rdmolops import RemoveHs
 from typing import List, Tuple
 
 
@@ -120,11 +119,12 @@ def draw_mol_svg(mol,molSize=(450,150),kekulize=False):
     return svg
 
 
-def get_best_rmsd(probe, ref):
-    probe = RemoveHs(probe)
-    ref = RemoveHs(ref)
-    rmsd = MA.GetBestRMS(probe, ref)
-    return rmsd
+def receptor_frame_rmsd(probe: Mol, ref: Mol) -> float:
+    """Symmetry-aware heavy-atom RMSD in a shared receptor frame, without fitting."""
+    probe, ref = Chem.RemoveAllHs(probe), Chem.RemoveAllHs(ref)
+    if probe.GetNumAtoms() != ref.GetNumAtoms() or probe.GetNumBonds() != ref.GetNumBonds():
+        raise ValueError("The prediction and ground truth must describe the same ligand")
+    return float(rdMolAlign.CalcRMS(probe, ref))
 
 
 def bond_type_to_int(bond):

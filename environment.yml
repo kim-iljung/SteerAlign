@@ -3,7 +3,6 @@ channels:
   - pytorch
   - nvidia
   - conda-forge
-  - defaults
 dependencies:
   - python=3.10
   - pytorch=2.2.1
@@ -12,16 +11,20 @@ dependencies:
   - scipy=1.13.1
   - scikit-learn=1.5.2
   - rdkit=2024.09.4
-  - networkx
+  - networkx=3.4.2
+  - tqdm
+  - pyyaml
   - easydict
+  - matplotlib
+  - pillow
   - git
   - pip
   - pip:
       - --find-links=https://data.pyg.org/whl/torch-2.2.1+cu121.html
-      - torch-geometric
-      - pyg_lib
-      - torch_scatter
-      - torch_sparse
-      - torch_cluster
+      - torch-geometric==2.5.3
+      - pyg_lib==0.4.0+pt22cu121
+      - torch_scatter==2.1.2+pt22cu121
+      - torch_sparse==0.6.18+pt22cu121
+      - torch_cluster==1.6.3+pt22cu121
       - git+https://github.com/kim-iljung/UFF_PyTorch.git
       - git+https://github.com/kim-iljung/VinaSF_PyTorch.git

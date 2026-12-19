@@ -3,7 +3,13 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXAMPLE_DIR="$REPO_ROOT/examples/disco_highlight"
-CHECKPOINT="${1:-${CHECKPOINT:-$REPO_ROOT/checkpoints/steeralign_1370.pt}}"
+CHECKPOINT="${1:-${CHECKPOINT:-$REPO_ROOT/checkpoints/steeralign_250.pt}}"
+
+# Prefer the matching development checkouts when they are next to SteerAlign.
+if [[ -f "$REPO_ROOT/../UFF_PyTorch/uff_torch/se3_torsion_vina.py" &&
+      -f "$REPO_ROOT/../VinaSF_PyTorch/vinasf_torch/model.py" ]]; then
+  export PYTHONPATH="$REPO_ROOT/../UFF_PyTorch:$REPO_ROOT/../VinaSF_PyTorch${PYTHONPATH:+:$PYTHONPATH}"
+fi
 
 python "$REPO_ROOT/steeralign_single.py" \
   --query "$EXAMPLE_DIR/query_3B24_ChI.sdf" \

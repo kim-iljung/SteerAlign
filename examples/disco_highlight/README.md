@@ -1,14 +1,6 @@
-# DISCO Highlight Example
+# DISCO example · HS90A/3B24
 
-This example is taken from the saved highlight montage case `HS90A/3B24`.
-
-- Target: `HS90A`
-- Query ligand: `3B24_ChI.sdf`
-- Template ligand: `4YKY_ChI.sdf`
-- Template protein: `4YKY_PRO.pdb`
-- Reference evaluation from the original run: Vina-selected Top-1 RMSD was about `1.33 A` for `bio5_default`, seed 1.
-
-Run from the repository root:
+The example uses the 3B24 query ligand and the 4YKY template ligand and protein. Run `./run_example.sh` from the repository root, or use the equivalent command below.
 
 ```bash
 python steeralign_single.py \
@@ -16,19 +8,15 @@ python steeralign_single.py \
   --reference examples/disco_highlight/template_4YKY_ChI.sdf \
   --receptor examples/disco_highlight/template_4YKY_PRO.pdb \
   --ground-truth examples/disco_highlight/query_3B24_ChI.sdf \
-  --checkpoint checkpoints/steeralign_1370.pt \
-  --num-samples 20 \
+  --checkpoint checkpoints/steeralign_250.pt \
+  --num-samples 20 --seed 1 \
   --out-dir aligned_output/hs90a_3b24
 ```
 
-Or run the wrapper script:
+The same query file serves two purposes. Sampling uses its molecular graph with a zero conformer. After VinaSF selects the lowest-energy pose, the runner reads the crystal coordinates to report symmetry-aware heavy-atom RMSD in the receptor frame with RDKit `CalcRMS`. No ligand fitting is applied.
+
+A CPU run with PyTorch 2.2.1 and RDKit 2024.09.4 selected pose 9 of 20 and gave 1.397 Å RMSD for that pose. This single example can vary with the platform and numerical backend.
 
 ```bash
-./run_example.sh
-```
-
-Open the generated poses:
-
-```bash
-pymol aligned_output/hs90a_3b24/view_alignment.pml
+(cd aligned_output/hs90a_3b24 && pymol view_alignment.pml)
 ```

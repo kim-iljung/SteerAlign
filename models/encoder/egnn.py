@@ -101,7 +101,7 @@ class E_GCL(nn.Module):
 
         # Pre-LN on node features before message passing
         h_normed = self.node_norm(h)
-        edge_feat = self.edge_model(h_normed[row], h_normed[col], radial, edge_attr, edge_mask)
+        edge_feat = self.edge_model(h_normed.index_select(0, row), h_normed.index_select(0, col), radial, edge_attr, edge_mask)
         edge_feat = self.edge_norm(edge_feat)  # edge normalization
 
         coord = self.coord_model(coord, edge_index, coord_diff, radial, edge_feat, node_mask, edge_mask, coord_mask)
@@ -119,7 +119,7 @@ class E_GCL(nn.Module):
 
     def coord2radial(self, edge_index, coord):
         row, col = edge_index
-        coord_diff = coord[row] - coord[col]
+        coord_diff = coord.index_select(0, row) - coord.index_select(0, col)
         radial = torch.sum((coord_diff)**2, 1).unsqueeze(1)
 
         norm = torch.sqrt(radial + 1e-8)

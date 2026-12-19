@@ -115,12 +115,27 @@ def _extend_graph_order(num_nodes, edge_index, edge_type, order=3):
     return new_edge_index, new_edge_type
     
 
+def radius_graph_sorted(pos, r, batch=None, **kwargs):
+    """Respect torch-cluster's sorted-batch contract without changing node order.
+
+    Paired batches store all query nodes followed by all reference nodes, so
+    their parity graph ids are not monotonic. Sort only the radius lookup and
+    map its edges back to the original layout used by the model.
+    """
+    if batch is None:
+        return radius_graph(pos, r=r, batch=None, **kwargs)
+    order = torch.argsort(batch, stable=True)
+    local_edges = radius_graph(pos.index_select(0, order), r=r,
+                               batch=batch.index_select(0, order), **kwargs)
+    return order[local_edges]
+
+
 def _extend_to_radius_graph(pos, edge_index, edge_type, cutoff, batch, unspecified_type_number=0):
 
     assert edge_type.dim() == 1
     N = pos.size(0)
 
-    rgraph_edge_index = radius_graph(pos, r=cutoff, batch=batch)    # (2, E_r)
+    rgraph_edge_index = radius_graph_sorted(pos, r=cutoff, batch=batch)    # (2, E_r)
     rgraph_edge_type = torch.full(
         (rgraph_edge_index.size(1),),
         fill_value=int(unspecified_type_number),
@@ -141,7 +156,7 @@ def _extend_to_radius_graph(pos, edge_index, edge_type, cutoff, batch, unspecifi
 
 def extend_to_cross_attention(pos, cutoff, batch, graph_idx):
 
-    rgraph_edge_index = radius_graph(pos, r=cutoff, batch=batch)    # (2, E_r)
+    rgraph_edge_index = radius_graph_sorted(pos, r=cutoff, batch=batch)    # (2, E_r)
     rgraph_edge_index = rgraph_edge_index[:,graph_idx[rgraph_edge_index[0]]!=graph_idx[rgraph_edge_index[1]]]
     
     return rgraph_edge_index

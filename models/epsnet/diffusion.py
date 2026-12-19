@@ -1,5 +1,6 @@
 # ===== Standard library =====
 import math
+import copy
 from typing import Optional, Tuple
 
 # ===== Third-party =====
@@ -10,17 +11,9 @@ import torch.nn.functional as F
 from torch_cluster import knn as _knn
 from torch_geometric.data import Batch
 from torch_scatter import scatter_add, scatter_max
-try:
-    from uff_torch import UFFTorch, build_uff_inputs, merge_uff_inputs
-except ImportError:
-    UFFTorch = None
-    build_uff_inputs = None
-    merge_uff_inputs = None
-
-try:
-    from vinasf_torch import VinaSFTorch
-except ImportError:
-    VinaSFTorch = None
+from uff_torch import UFFTorch, build_uff_inputs, merge_uff_inputs
+from uff_torch.optimizer import armijo_uff_update
+from vinasf_torch import VinaSFTorch
 from utils.gaussian_overlap_torch import gaussian_shape_color_tanimoto
 
 # ===== Local (project) =====
@@ -28,6 +21,7 @@ from utils.gaussian_overlap_torch import gaussian_shape_color_tanimoto
 from ..encoder.egnn import EGNN
 from ..encoder.edge import MLPEdgeEncoder
 from ..common import extend_graph_order_radius
+from ..graph_context import prepare_graph_context
 
 from concurrent.futures import ProcessPoolExecutor   # [ADD]
 import multiprocessing as mp     
@@ -76,13 +70,16 @@ class SinusoidalPosEmb(nn.Module):
         if dim % 2 != 0:
             raise ValueError(f"Embedding dimension ({dim}) must be even.")
         self.dim = dim
+        self.register_buffer('_frequencies', None, persistent=False)
 
     def forward(self, t: torch.Tensor) -> torch.Tensor:
         device = t.device
         t = t.float()
         half_dim = self.dim // 2
-        emb = math.log(10000) / (half_dim - 1)
-        emb = torch.exp(torch.arange(half_dim, device=device).float() * -emb)
+        if self._frequencies is None or self._frequencies.device != device or self._frequencies.dtype != torch.float32:
+            scale = math.log(10000) / (half_dim - 1)
+            self._frequencies = torch.exp(torch.arange(half_dim, device=device).float() * -scale)
+        emb = self._frequencies
         pos = t.unsqueeze(-1) * emb.unsqueeze(0)
         return torch.cat((pos.sin(), pos.cos()), dim=-1).float()
 
@@ -209,6 +206,7 @@ class CrossAttention(nn.Module):
 
         # [수정6] Distance-aware attention bias (RBF encoding)
         self.num_rbf = 16
+        self.register_buffer('_rbf_centers', None, persistent=False)
         self.dist_proj = nn.Sequential(
             nn.Linear(self.num_rbf, heads),  # [num_rbf] → [H]
         )
@@ -278,6 +276,7 @@ class CrossAttention(nn.Module):
         pre_v: torch.Tensor | None = None,
         pre_rh: torch.Tensor | None = None,
         coord_chunk_M: int = 256,
+        populated_chunks: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         h_q: [B,N,D], x_q: [B,N,3], mask_q: [B,N] (True=valid)
@@ -313,7 +312,9 @@ class CrossAttention(nn.Module):
 
         # [수정6] Distance-aware attention bias
         dist_qr = torch.cdist(x_q, x_r)  # [B,N,M]
-        rbf_centers = torch.linspace(0, 10, self.num_rbf, device=dist_qr.device)
+        if self._rbf_centers is None or self._rbf_centers.device != dist_qr.device or self._rbf_centers.dtype != torch.float32:
+            self._rbf_centers = torch.linspace(0, 10, self.num_rbf, device=dist_qr.device)
+        rbf_centers = self._rbf_centers
         rbf = torch.exp(-((dist_qr.unsqueeze(-1) - rbf_centers) ** 2) / 1.0)  # [B,N,M,num_rbf]
         dist_bias = self.dist_proj(rbf).permute(0, 3, 1, 2)  # [B,H,N,M]
         logits_real = logits_real + dist_bias
@@ -392,7 +393,7 @@ class CrossAttention(nn.Module):
         for m0 in range(0, M, chunk):
             m1 = min(M, m0 + chunk)
             mr_chunk = mask_r[:, m0:m1]               # [B,m]
-            if not torch.any(mr_chunk):
+            if not populated_chunks and not torch.any(mr_chunk):
                 continue
 
             # [B,N,m,3]
@@ -534,8 +535,22 @@ class CrossGraphAligner(nn.Module):
         x_out[idx_q_all] = x_q_new[mask_q]
         return h_out, x_out
 
-    def forward(self, h, x, batch, graph_idx):
-        pack = self._pack_by_pair(h, x, batch, graph_idx)
+    def forward(self, h, x, batch, graph_idx, pair_layout=None):
+        if pair_layout is None:
+            pack = self._pack_by_pair(h, x, batch, graph_idx)
+        else:
+            p = pair_layout
+            B, nq, nr = p['B'], p['nq'], p['nr']
+            if nq == 0 or nr == 0:
+                return h, x
+            def pad(values, slots, width):
+                padded = values.new_zeros((B * width, values.size(-1)))
+                return padded.index_copy(0, slots, values).view(B, width, -1)
+            pack = dict(h_q=pad(h[:nq], p['qslot'], p['max_q']),
+                        x_q=pad(x[:nq], p['qslot'], p['max_q']),
+                        h_r=pad(h[nq:], p['rslot'], p['max_r']),
+                        x_r=pad(x[nq:], p['rslot'], p['max_r']),
+                        mask_q=p['mask_q'], mask_r=p['mask_r'])
         if pack is None:
             return h, x
 
@@ -549,10 +564,15 @@ class CrossGraphAligner(nn.Module):
                 h_q, x_q, h_r, x_r, mask_q, mask_r,
                 pre_k=k_r, pre_v=v_r, pre_rh=rh,
                 coord_chunk_M=self.coord_chunk_M,
+                populated_chunks=(pair_layout is not None),
             )
 
         # 글로벌 Q로 언팩
-        h, x = self._unpack_Q(h_q, x_q, pack, h, x)
+        if pair_layout is None:
+            h, x = self._unpack_Q(h_q, x_q, pack, h, x)
+        else:
+            h = torch.cat((h_q.flatten(0, 1).index_select(0, p['qslot']), h[nq:]))
+            x = torch.cat((x_q.flatten(0, 1).index_select(0, p['qslot']), x[nq:]))
         return h, x
 
 
@@ -696,14 +716,29 @@ class HarmonicPrior:
 
         # 2. Per-bond ideal lengths
         row, col = edge_index
-        Z = torch.clamp(atom_type.long(), 1, 118)
+        Z = torch.clamp(atom_type.long(), 1, 118).cpu().tolist()
+        row_cpu, col_cpu = edge_index.cpu().tolist()
+        types_cpu = edge_type.cpu().tolist()
         d_ideal = torch.tensor([
-            self._get_ideal_length(int(Z[r]), int(Z[c]), int(edge_type[e]))
-            for e, (r, c) in enumerate(zip(row.tolist(), col.tolist()))
+            self._get_ideal_length(Z[r], Z[c], bond_type)
+            for r, c, bond_type in zip(row_cpu, col_cpu, types_cpu)
         ], device=device, dtype=torch.float32)
 
         # 3. Langevin dynamics
-        num_graphs = int(batch.max().item()) + 1
+        batch_cpu = batch.cpu()
+        counts = torch.bincount(batch_cpu)
+        num_graphs = counts.numel()
+        # Small, equally sized molecules use the same mean reduction kernel in
+        # batched form. Larger/unequal/unsorted graphs keep the indexed path.
+        uniform_nodes = int(counts[0]) if num_graphs else 0
+        use_batched_center = (
+            0 < uniform_nodes <= 128
+            and bool((counts == uniform_nodes).all())
+            and torch.equal(batch_cpu, torch.arange(num_graphs).repeat_interleave(uniform_nodes))
+        )
+        # Reuse integer indices: boolean indexing synchronizes the GPU each time.
+        graph_indices = ([] if use_batched_center else
+                         [(batch == g).nonzero(as_tuple=True)[0] for g in range(num_graphs)])
         for step in range(self.langevin_steps):
             diff = x[row] - x[col]                                          # [E, 3]
             dist = torch.linalg.norm(diff, dim=-1, keepdim=True) + 1e-8     # [E, 1]
@@ -718,9 +753,13 @@ class HarmonicPrior:
             force_per_atom.scatter_add_(0, row.unsqueeze(-1).expand_as(force), force)
 
             # Remove per-graph center-of-mass force
-            for g in range(num_graphs):
-                mask = (batch == g)
-                force_per_atom[mask] -= force_per_atom[mask].mean(dim=0)
+            if use_batched_center:
+                grouped = force_per_atom.view(num_graphs, uniform_nodes, 3)
+                grouped.sub_(grouped.mean(dim=1, keepdim=True))
+            else:
+                for indices in graph_indices:
+                    values = force_per_atom.index_select(0, indices)
+                    force_per_atom.index_copy_(0, indices, values - values.mean(dim=0))
 
             # Langevin update
             x = x + self.step_size * force_per_atom
@@ -728,9 +767,13 @@ class HarmonicPrior:
                 x = x + self.noise_scale * self.step_size * torch.randn_like(x)
 
         # 4. Remove per-graph center of mass
-        for g in range(num_graphs):
-            mask = (batch == g)
-            x[mask] -= x[mask].mean(dim=0)
+        if use_batched_center:
+            grouped = x.view(num_graphs, uniform_nodes, 3)
+            grouped.sub_(grouped.mean(dim=1, keepdim=True))
+        else:
+            for indices in graph_indices:
+                values = x.index_select(0, indices)
+                x.index_copy_(0, indices, values - values.mean(dim=0))
 
         return x
 
@@ -755,8 +798,7 @@ class DiffAlign(nn.Module):
         gnn_layers_intra_2: int = 6,       # [수정12] 4 → 6 (Stage 2 refinement 강화)
         gnn_layers_inter: int = 8,
         max_atom_types: int = 100,
-        self_condition_prob: float = 0.8,
-        self_condition_dropout_prob: float = 0.2,
+        self_condition_prob: float = 0.5,
         self_condition_time_power: float = 1.0,
         self_condition_time_floor: float = 0.05,
         sc_input_gate_init_bias: float = 0.0,
@@ -779,7 +821,7 @@ class DiffAlign(nn.Module):
     ):
         super().__init__()
 
-        if prediction_target not in ('delta', 'v'):
+        if prediction_target not in ('x0', 'delta', 'v'):
             raise ValueError(f"Unknown prediction_target: {prediction_target}")
         self.prediction_target = prediction_target
 
@@ -807,9 +849,13 @@ class DiffAlign(nn.Module):
         self.register_buffer('posterior_mean_coef1', betas * torch.sqrt(alphas_cumprod_prev) / (1. - alphas_cumprod + 1e-12))
         self.register_buffer('posterior_mean_coef2', torch.sqrt(alphas) * (1. - alphas_cumprod_prev) / (1. - alphas_cumprod + 1e-12))
 
-        # [수정2] Min-SNR timestep weighting buffer
+        # Min-SNR is defined in x0 error space. Delta errors are identical to
+        # x0 errors; velocity errors require division by SNR+1.
         snr = alphas_cumprod / (1.0 - alphas_cumprod + 1e-12)
-        self.register_buffer('snr_weights', torch.clamp(snr, max=min_snr_gamma) / (snr + 1e-12))
+        snr_weights = torch.clamp(snr, max=min_snr_gamma)
+        if self.prediction_target == 'v':
+            snr_weights = snr_weights / (snr + 1.0)
+        self.register_buffer('snr_weights', snr_weights)
 
         vdw = torch.full((119,), 1.70, dtype=torch.float32)
         vdw[1] = 1.20
@@ -900,7 +946,8 @@ class DiffAlign(nn.Module):
         self.repulsion_margin = float(repulsion_margin)
         self.repulsion_exclude_hops = int(repulsion_exclude_hops)
         self.self_condition_prob = float(self_condition_prob)
-        self.self_condition_dropout_prob = float(self_condition_dropout_prob)
+        if not 0.0 <= self.self_condition_prob <= 1.0:
+            raise ValueError('self_condition_prob must be between 0 and 1')
         self.self_condition_time_power = float(self_condition_time_power)
         self.self_condition_time_floor = float(self_condition_time_floor)
         self.sc_input_gate_init_bias = float(sc_input_gate_init_bias)
@@ -983,17 +1030,8 @@ class DiffAlign(nn.Module):
         # Cache topology edges (order extension — depends only on bond graph, not coords)
         num_nodes = merged_atom_type.size(0)
         graph_batch = merged_graph_idx
-        self._topo_edge_cache = extend_graph_order_radius(
-            num_nodes=num_nodes,
-            pos=merged_pos,  # pos only used for radius, but we cache order-only
-            edge_index=merged_edge_index,
-            edge_type=merged_edge_type,
-            batch=graph_batch,
-            order=3,
-            cutoff=8,
-            extend_order=True,
-            extend_radius=False,
-        )
+        self._cached_graph_context = prepare_graph_context(query_batch, reference_batch, self.repulsion_exclude_hops)
+        self._topo_edge_cache = self._cached_graph_context['topology']
 
     def _clear_inference_cache(self):
         """Clear all inference caches."""
@@ -1005,6 +1043,7 @@ class DiffAlign(nn.Module):
             '_cached_num_graphs', '_cached_num_nodes',
             '_cached_qmask_bool', '_cached_coord_mask',
             '_cached_merge_pos_buf',
+            '_cached_graph_context',
         ):
             if hasattr(self, attr):
                 delattr(self, attr)
@@ -1016,6 +1055,8 @@ class DiffAlign(nn.Module):
         abar,
         sig,
     ) -> torch.Tensor:
+        if self.prediction_target == 'x0':
+            return prediction
         if self.prediction_target == 'delta':
             return x_t + prediction
         return abar * x_t - sig * prediction
@@ -1028,6 +1069,8 @@ class DiffAlign(nn.Module):
         sig,
         eps: torch.Tensor,
     ) -> torch.Tensor:
+        if self.prediction_target == 'x0':
+            return x0
         if self.prediction_target == 'delta':
             return x0 - x_t
         return abar * eps - sig * x0
@@ -1114,6 +1157,8 @@ class DiffAlign(nn.Module):
         self_condition_scale: float = 1.0,
         sc_coord_gate_1_scale: float = 1.0,
         sc_coord_gate_2_scale: float = 1.0,
+        _graph_context=None,
+        _stage1_cache=None,
     ) -> torch.Tensor:
         """
         입력:
@@ -1177,11 +1222,16 @@ class DiffAlign(nn.Module):
             device_to_use = query_batch.pos.device if hasattr(query_batch, 'pos') else 'cpu'
             return torch.zeros((0, 3), device=device_to_use)
 
+        if use_cached_merge:
+            _graph_context = self._cached_graph_context
+        elif _graph_context is None:
+            _graph_context = prepare_graph_context(query_batch, reference_batch, self.repulsion_exclude_hops)
+
         device = x_base.device
         x_in = x_base
 
         # (B) 임베딩 — [수정14-1] use cache if available (inference)
-        if not self.training and hasattr(self, '_cached_node_feat') and self._cached_node_feat is not None:
+        if use_cached_merge and self._cached_node_feat is not None:
             node_feat = self._cached_node_feat
             query_emb = self._cached_query_emb
         else:
@@ -1194,7 +1244,7 @@ class DiffAlign(nn.Module):
         if use_cached_merge and hasattr(self, '_cached_query_nodes'):
             num_query_nodes = int(self._cached_query_nodes)
         else:
-            num_query_nodes = int(qmask_bool.sum().item())
+            num_query_nodes = int(query_batch.num_nodes)
         debug_query_mask = None
         debug_merge_query_mask = None
         if return_sc_debug:
@@ -1222,8 +1272,8 @@ class DiffAlign(nn.Module):
                 query_time_emb = time_emb[:num_query_nodes]
                 query_t = t[query_batch.batch[:num_query_nodes]]
             else:
-                query_pos = x_base[qmask_bool]
-                query_time_emb = time_emb[qmask_bool]
+                query_pos = x_base[:num_query_nodes]
+                query_time_emb = time_emb[:num_query_nodes]
                 query_t = t[query_batch.batch]
 
             disp_query = (x_self_cond - query_pos) * float(self_condition_scale)
@@ -1232,11 +1282,6 @@ class DiffAlign(nn.Module):
             sc_gate_query = self.sc_input_gate(sc_gate_input).to(dtype=x_in.dtype)
             sc_time_scale_query = self._self_condition_time_scale(query_t, dtype=x_in.dtype)
             sc_gate_query = sc_gate_query * sc_time_scale_query
-            if self.training and self.self_condition_dropout_prob > 0.0:
-                keep_graph = (
-                    torch.rand(query_batch.num_graphs, device=device) >= self.self_condition_dropout_prob
-                ).to(sc_gate_query.dtype).unsqueeze(-1)
-                sc_gate_query = sc_gate_query * keep_graph[query_batch.batch]
 
             x_self_cond_used = query_pos + sc_gate_query * disp_query
 
@@ -1245,7 +1290,7 @@ class DiffAlign(nn.Module):
             if use_cached_merge:
                 x_pred_full[:num_query_nodes] = x_self_cond_used
             else:
-                x_pred_full[qmask_bool] = x_self_cond_used
+                x_pred_full[:num_query_nodes] = x_self_cond_used
 
             sc_residual_full = x_pred_full - x_base
 
@@ -1264,28 +1309,15 @@ class DiffAlign(nn.Module):
                 sc_gate_full[:num_query_nodes] = sc_gate_query
                 sc_time_scale_full[:num_query_nodes] = sc_time_scale_query
             else:
-                self_cond_emb[qmask_bool] = self_cond_query_emb
-                sc_gate_full[qmask_bool] = sc_gate_query
-                sc_time_scale_full[qmask_bool] = sc_time_scale_query
+                self_cond_emb[:num_query_nodes] = self_cond_query_emb
+                sc_gate_full[:num_query_nodes] = sc_gate_query
+                sc_time_scale_full[:num_query_nodes] = sc_time_scale_query
             query_with_sc = query_emb + self_cond_emb
 
         h = torch.cat([node_feat, time_emb, query_with_sc], dim=-1)
 
         # (C) [수정14-2] Topology edge caching: use cache if available (inference)
-        if not self.training and hasattr(self, '_topo_edge_cache') and self._topo_edge_cache is not None:
-            ordered_edge_index, ordered_edge_type = self._topo_edge_cache
-        else:
-            ordered_edge_index, ordered_edge_type = extend_graph_order_radius(
-                num_nodes=num_nodes,
-                pos=x_in,
-                edge_index=base_edge_index,
-                edge_type=base_edge_type,
-                batch=graph_batch,
-                order=3,
-                cutoff=8,
-                extend_order=True,
-                extend_radius=False,
-            )
+        ordered_edge_index, ordered_edge_type = _graph_context['topology']
         edge_index, edge_type = extend_graph_order_radius(
             num_nodes=num_nodes,
             pos=x_in,
@@ -1315,26 +1347,35 @@ class DiffAlign(nn.Module):
                 sc_edge_emb = sc_edge_emb * edge_gate
             e = e + sc_edge_emb
 
-        h1, x1 = self.intra_encoder(
-            h=h, x=x_in, edges=edge_index, edge_attr=e,
-            coord_mask=coord_mask,
-        )
+        # CFG's unconditional/conditional passes have identical stage 1. The
+        # sampler supplies a fresh cache for exactly those two no-grad calls.
+        if _stage1_cache is not None and 'result' in _stage1_cache:
+            h1, x1, gate1 = _stage1_cache['result']
+        else:
+            h1, x1 = self.intra_encoder(
+                h=h, x=x_in, edges=edge_index, edge_attr=e,
+                coord_mask=coord_mask,
+            )
 
-        # [수정3A] Equivariant SC residual update (stage 1).
-        # Use the fixed residual d = x_self_cond - x_t instead of chasing x1.
-        if sc_residual_full is not None:
-            gate1 = self.sc_coord_gate_1(h1)
-            if sc_time_scale_full is not None:
-                gate1 = gate1 * sc_time_scale_full.to(gate1.dtype)
-            gate1 = gate1 * float(sc_coord_gate_1_scale)
-            x1 = x1 + gate1 * sc_residual_full * coord_mask
+            # Equivariant SC residual update using d = x_self_cond - x_t.
+            if sc_residual_full is not None:
+                gate1 = self.sc_coord_gate_1(h1)
+                if sc_time_scale_full is not None:
+                    gate1 = gate1 * sc_time_scale_full.to(gate1.dtype)
+                gate1 = gate1 * float(sc_coord_gate_1_scale)
+                x1 = x1 + gate1 * sc_residual_full * coord_mask
+            if _stage1_cache is not None:
+                if torch.is_grad_enabled() or self.training:
+                    raise ValueError('Stage-1 reuse requires eval mode without gradients')
+                _stage1_cache['result'] = (h1, x1, gate1)
 
         # [수정4] Keep stage-1 features for stage-2 skip connection.
         h1_skip = h1
 
         # (D) Cross (Q만 이동)
         if condition:
-            h_cross, x_cross = self.cross_aligner(h1, x1, batch=node_batch, graph_idx=graph_batch)
+            h_cross, x_cross = self.cross_aligner(h1, x1, batch=node_batch, graph_idx=graph_batch,
+                                                 pair_layout=_graph_context['layout'])
         else:
             h_cross, x_cross = h1, x1
 
@@ -1398,12 +1439,15 @@ class DiffAlign(nn.Module):
                 "sc_coord_gate_2": _cpu_debug_slice(gate2, debug_merge_query_mask),
             }
 
-        prediction_hat = x - x_base
+        # EGNN's coordinates are the direct clean-coordinate prediction in x0
+        # mode. Keep the historical residual interface for delta/v checkpoints.
+        prediction_hat = x if self.prediction_target == 'x0' else x - x_base
         return prediction_hat
 
     # -------------- Training loss --------------
 
-    def get_loss(self, query_batch: Batch, reference_batch: Batch, clamp: float = 1e-10):
+    def get_loss(self, query_batch: Batch, reference_batch: Batch, clamp: float = 1e-10,
+                 _graph_context=None):
         """
         Configurable supervision on residual target + repulsion(옵션)
         - Isotropic: 그래프별 스텝 t에 대해 ᾱ_t, (1-ᾱ_t)를 스칼라로 사용
@@ -1432,8 +1476,11 @@ class DiffAlign(nn.Module):
         x_t = abar_n * x0 + sig_n * eps                                         # [Nq,3]
         pred_target = self._target_from_clean(x0=x0, x_t=x_t, abar=abar_n, sig=sig_n, eps=eps)
 
-        noisy_query = query_batch.clone(); noisy_query.pos = x_t
-        query_node_idx = _query_node_indices_from_ptr(query_batch.ptr, reference_batch.ptr, device=device)
+        noisy_query = copy.copy(query_batch); noisy_query.pos = x_t
+        # The GPU-resident loader can supply immutable topology/padding/pair
+        # metadata for this exact batch. Coordinates and radius edges stay live.
+        graph_context = (_graph_context if _graph_context is not None else
+                         prepare_graph_context(query_batch, reference_batch, self.repulsion_exclude_hops))
 
         # Always use conditioning during training/inference for loss computation.
         use_condition = True
@@ -1441,12 +1488,20 @@ class DiffAlign(nn.Module):
         # self-conditioning: detached x0_hat from a no-grad pass
         x_self_cond = None
         if self.training and (torch.rand(1, device=device) < self.self_condition_prob):
-            with torch.no_grad():
+            # Keep the caller's AMP dtype, but prevent the no-grad bootstrap
+            # from caching detached weight casts for the main gradient pass.
+            sc_amp_enabled = (
+                torch.is_autocast_enabled() if device.type == 'cuda'
+                else torch.is_autocast_cpu_enabled()
+            )
+            with torch.no_grad(), torch.autocast(
+                device_type=device.type, enabled=sc_amp_enabled, cache_enabled=False
+            ):
                 pred_sc_merged = self(
                     noisy_query, reference_batch, t_graph,
-                    condition=use_condition, x_self_cond=None
+                    condition=use_condition, x_self_cond=None, _graph_context=graph_context
                 )
-                pred_sc = pred_sc_merged.index_select(0, query_node_idx)
+                pred_sc = pred_sc_merged[:query_batch.num_nodes]
                 x_self_cond = self._prediction_to_x0(
                     x_t=x_t,
                     prediction=pred_sc,
@@ -1454,12 +1509,14 @@ class DiffAlign(nn.Module):
                     sig=sig_n,
                 ).detach()
 
+        self._last_training_sc = (x_self_cond is not None)
+
         pred_merged = self(
             noisy_query, reference_batch, t_graph,
-            condition=use_condition, x_self_cond=x_self_cond
+            condition=use_condition, x_self_cond=x_self_cond, _graph_context=graph_context
         )
 
-        pred = pred_merged.index_select(0, query_node_idx)                      # [Nq,3]
+        pred = pred_merged[:query_batch.num_nodes]                              # [Nq,3]
 
         # [수정2] Min-SNR timestep weighting
         snr_w_g = self.snr_weights[t_graph]                                    # [G]
@@ -1478,13 +1535,13 @@ class DiffAlign(nn.Module):
         w_pred = float(getattr(self, 'prediction_loss_weight', 1.0))
         w_rep = float(getattr(self, 'repulsion_weight', self.repulsion_weight))
         if w_rep != 0.0:
-            rep_loss = self._repulsion_loss(query_batch, x0_hat)
+            rep_loss = self._repulsion_loss(query_batch, x0_hat, graph_context=graph_context)
         else:
             rep_loss = x0_hat.new_zeros(())
         loss = w_pred * pred_loss + w_rep * rep_loss
         return loss
 
-    def _repulsion_loss(self, qb: Batch, x0_hat: torch.Tensor) -> torch.Tensor:
+    def _repulsion_loss(self, qb: Batch, x0_hat: torch.Tensor, graph_context=None) -> torch.Tensor:
         """
         [수정1+11] k-hop(≤repulsion_exclude_hops) 쌍 제외 후 마진 기반 충돌 페널티.
         Bug fix: @torch.no_grad() 제거 → gradient가 x0_hat으로 흐름.
@@ -1494,6 +1551,27 @@ class DiffAlign(nn.Module):
         n_total = qb.num_nodes
         if n_total == 0:
             return torch.tensor(0.0, device=device, requires_grad=True)
+
+        if graph_context is not None:
+            # Pairwise operations are independent across graphs. Compute them
+            # once, then preserve the original per-graph means and ordered sum.
+            counts = graph_context['repulsion_counts']
+            pairs = graph_context['repulsion_pairs']
+            total = x0_hat.new_zeros(())
+            if pairs.numel() == 0:
+                return total
+            vdw = self.vdw_radii.to(device=device, dtype=x0_hat.dtype)
+            Z = qb.Z.long() if getattr(qb, 'Z', None) is not None else qb.atom_type.long().clamp(1, 118)
+            i, j = pairs
+            margin = ((vdw[Z[i].clamp(0, 118)] + vdw[Z[j].clamp(0, 118)]) * 0.85 - 0.10).clamp_min(max(0.50, self.repulsion_margin))
+            d = torch.linalg.norm(x0_hat[i] - x0_hat[j], dim=-1)
+            penalties = F.relu(margin - d) ** 2
+            count = 0
+            for penalty in penalties.split(counts):
+                if penalty.numel():
+                    total = total + penalty.mean()
+                    count += 1
+            return total / max(1, count)
 
         upto = int(self.repulsion_exclude_hops)
 
@@ -1587,6 +1665,13 @@ class DiffAlign(nn.Module):
         uff_guidance_scale: float = 0.0,      # 0 → UFF 비활성
         uff_inner_steps: int = 8,
         uff_inner_step_momentum: float = 0.0,
+        uff_update_mode: str = "legacy",
+        uff_scope: str = "complex",
+        uff_armijo_trust_radius: float = 0.02,
+        uff_armijo_shrink: float = 0.5,
+        uff_armijo_c1: float = 1e-4,
+        uff_armijo_max_trials: int = 16,
+        uff_armijo_trace: bool = False,
         uff_clamp: float = 1.0,
         uff_start_ratio: float = 0.0,         # (t/(T-1)) < ratio 이면 UFF/Vina skip
         snr_gate_gamma: float = 1.0,          # gate(t) = (1 - σ_t)^γ
@@ -1601,6 +1686,7 @@ class DiffAlign(nn.Module):
         vina_inner_steps: int = 1,
         vina_clamp: float = 1.0,
         vina_perm_qb2rd=None,                 # (Nq,) permutation
+        vina_update_mode: str = "cartesian",  # isolated geometry pilot; default path unchanged
         # ---- Shape/Color Gaussian-overlap Tanimoto 옵션 ----
         shape_tani_guidance_scale: float = 0.0,
         color_tani_guidance_scale: float = 0.0,
@@ -1626,6 +1712,11 @@ class DiffAlign(nn.Module):
         init_rigid_rotate: bool = False,
         init_rigid_trans_std: float = 0.0,
         guidance_order: str = "vina_tani_uff",
+        # Optional S1 search extensions. The default retains the original path.
+        steering_strategy: str = "sequential",
+        guidance_progress_start: float = 0.0,
+        guidance_progress_end: float = 1.0,
+        guidance_ramp: bool = False,
         # ---- Warm-start (SDEdit-style) ----
         x_init: torch.Tensor = None,   # [num_nodes, 3] or None
         t_start: int = -1,              # -1 -> start from T-1 (default)
@@ -1649,9 +1740,43 @@ class DiffAlign(nn.Module):
         """
 
         device = self.betas.device
+        uff_scope = str(uff_scope).lower()
+        if uff_scope not in {"complex", "ligand"}:
+            raise ValueError("uff_scope must be 'complex' or 'ligand'")
+        uff_update_mode = str(uff_update_mode).lower()
+        if uff_update_mode not in {"armijo", "legacy"}:
+            raise ValueError("uff_update_mode must be 'armijo' or 'legacy'")
+        if uff_update_mode == "armijo" and float(uff_inner_step_momentum) != 0.0:
+            raise ValueError("Armijo UFF requires zero momentum; use legacy for the historical update")
+        self._last_uff_optimizer_trace = []
+        vina_update_mode = str(vina_update_mode).lower().strip()
+        if vina_update_mode not in {"cartesian", "se3_torsion"}:
+            raise ValueError("vina_update_mode must be cartesian or se3_torsion")
+        self._last_vina_optimizer_trace = []
+        self._last_vina_torsion_plan = None
         qb = query_batch.to(device)
         rb = reference_batch.to(device)
         T = self.num_timesteps
+
+        steering_strategy = str(steering_strategy).lower().strip()
+        if steering_strategy not in {"sequential", "interleaved", "joint", "pcgrad", "norm_balanced", "post_only"}:
+            raise ValueError("Unknown steering_strategy: " + steering_strategy)
+        progress_start = float(guidance_progress_start)
+        progress_end = float(guidance_progress_end)
+        if not (math.isfinite(progress_start) and math.isfinite(progress_end)
+                and 0.0 <= progress_start < progress_end <= 1.0):
+            raise ValueError("Guidance progress must satisfy 0 <= start < end <= 1")
+        advanced_guidance = (steering_strategy != "sequential" or progress_start != 0.0
+                             or progress_end != 1.0 or bool(guidance_ramp))
+        if uff_update_mode == "armijo" and advanced_guidance and uff_guidance_scale > 0.0:
+            raise ValueError("Armijo pilot supports default sequential guidance only")
+        if advanced_guidance and (shape_tani_guidance_scale > 0.0 or color_tani_guidance_scale > 0.0):
+            raise ValueError("Advanced steering supports VinaSF/UFF only; Tanimoto requires the default sequential path")
+        if vina_update_mode == "se3_torsion":
+            if advanced_guidance or guidance_order != "vina_tani_uff":
+                raise ValueError("SE3/torsion Vina pilot requires default sequential Vina-before-UFF")
+            if shape_tani_guidance_scale > 0.0 or color_tani_guidance_scale > 0.0:
+                raise ValueError("SE3/torsion Vina pilot excludes Tanimoto experts")
 
         if transition_mode not in ("ddpm", "vpsde"):
             raise ValueError(f"Unknown transition_mode: {transition_mode}")
@@ -1676,17 +1801,11 @@ class DiffAlign(nn.Module):
         use_uff = (
             uff_guidance_scale > 0.0
             and (query_mols is not None)
-            and (pocket_mols is not None)
+            and (uff_scope == "ligand" or pocket_mols is not None)
         )
 
         if use_uff:
-            if UFFTorch is None or build_uff_inputs is None or merge_uff_inputs is None:
-                raise ImportError(
-                    "UFF guidance requires the optional uff_torch module. "
-                    "Install it or set --uff-guidance-scale 0."
-                )
             assert len(query_mols) == qb.num_graphs
-            assert len(pocket_mols) == qb.num_graphs
 
             q_inputs = build_uff_inputs(
                 query_mols,
@@ -1696,43 +1815,36 @@ class DiffAlign(nn.Module):
                 ignore_interfragment_interactions=False,
             )
 
-            p_inputs = build_uff_inputs(
-                pocket_mols,
-                device=device,
-                dtype=torch.float32,
-                vdw_distance_multiplier=uff_vdw_multiplier,
-                ignore_interfragment_interactions=False,
-            )
-
-            qp_inputs = merge_uff_inputs(
-                q_inputs,
-                p_inputs,
-                ignore_interfragment_interactions=False,
-                vdw_distance_multiplier=float(uff_vdw_multiplier),
-            )
-
-            uff_model = UFFTorch(qp_inputs).to(device).eval()
-            uff_model._vdw_distance_multiplier = float(uff_vdw_multiplier)
-
-            def _mol_to_coords_tensor(m):
-                conf = m.GetConformer()
-                return torch.tensor(
-                    [
-                        [
-                            conf.GetAtomPosition(k).x,
-                            conf.GetAtomPosition(k).y,
-                            conf.GetAtomPosition(k).z,
-                        ]
-                        for k in range(m.GetNumAtoms())
-                    ],
+            if uff_scope == "ligand":
+                # Do not inspect, type, or evaluate receptor atoms in this scope.
+                uff_model = UFFTorch(q_inputs).to(device).eval()
+                pocket_coords_fixed = q_inputs.coordinates.new_empty((B, 0, 3))
+            else:
+                assert len(pocket_mols) == qb.num_graphs
+                p_inputs = build_uff_inputs(
+                    pocket_mols,
                     device=device,
                     dtype=torch.float32,
+                    vdw_distance_multiplier=uff_vdw_multiplier,
+                    ignore_interfragment_interactions=False,
                 )
 
-            pocket_coords_fixed = torch.stack(
-                [_mol_to_coords_tensor(m) for m in pocket_mols],
-                dim=0,
-            )  # [B,Np,3]
+                qp_inputs = merge_uff_inputs(
+                    q_inputs,
+                    p_inputs,
+                    ignore_interfragment_interactions=False,
+                    vdw_distance_multiplier=float(uff_vdw_multiplier),
+                )
+
+                uff_model = UFFTorch(qp_inputs).to(device).eval()
+
+                # The complex scope retains the original preparation/math.
+                pocket_coords_fixed = (
+                    p_inputs.batch_coordinates
+                    if p_inputs.batch_coordinates is not None
+                    else p_inputs.coordinates.unsqueeze(0)
+                ).detach()  # [B,Np,3]
+            uff_model._vdw_distance_multiplier = float(uff_vdw_multiplier)
         else:
             uff_model = None
             pocket_coords_fixed = None
@@ -1740,14 +1852,20 @@ class DiffAlign(nn.Module):
         # ---------- VinaSF 세팅 ----------
         use_vina = (vina_guidance_scale > 0.0)
         if use_vina:
-            if VinaSFTorch is None:
-                raise ImportError(
-                    "VinaSF guidance requires the optional vinasf_torch module. "
-                    "Install it or set --vina-guidance-scale 0."
-                )
             vina_model = VinaSFTorch.from_rdkit(pocket_mols[0], query_mols[0]).to(device).eval()
             if vina_perm_qb2rd is not None:
                 vina_perm_qb2rd = vina_perm_qb2rd.to(device)
+            if vina_update_mode == "se3_torsion":
+                from uff_torch.se3_torsion_vina import build_torsion_plan, topology_signature, se3_torsion_vina_update
+                if len(query_mols) != B or any(mol.GetNumAtoms() != Nq for mol in query_mols):
+                    raise ValueError("SE3/torsion Vina requires the same query topology/atom count in every candidate")
+                vina_torsion_plan = build_torsion_plan(query_mols[0])
+                if any(topology_signature(mol) != vina_torsion_plan['topology'] for mol in query_mols[1:]):
+                    raise ValueError("SE3/torsion Vina requires identical RDKit atom ordering/topology across candidates")
+                if vina_perm_qb2rd is not None and not torch.equal(
+                        vina_perm_qb2rd.sort().values, torch.arange(Nq, device=device)):
+                    raise ValueError("vina_perm_qb2rd must be a bijection of query atom indices")
+                self._last_vina_torsion_plan = vina_torsion_plan
         else:
             vina_model = None
 
@@ -1867,7 +1985,137 @@ class DiffAlign(nn.Module):
             traj_q_end = 0
 
         # [수정14-6] Pre-allocate cur_q once, reuse by updating pos only
-        cur_q = qb.clone()
+        cur_q = copy.copy(qb)
+        # Transfer schedule scalars once, instead of synchronizing CUDA at
+        # every reverse step. Preserve the original float32 multiplication and
+        # Python sqrt used for posterior noise.
+        sigma_values = self.sqrt_one_minus_alphas_cumprod.detach().cpu().tolist()
+        noise_variance = self.posterior_variance
+        if noise_temperature != 1.0:
+            noise_variance = (noise_temperature ** 2) * noise_variance
+        variance_values = noise_variance.detach().cpu().tolist()
+
+        # Counts refer to batched force evaluations, not individual poses or
+        # denoiser forwards. A force call evaluates every candidate in parallel.
+        steering_metadata = dict(
+            strategy=steering_strategy, progress_start=progress_start,
+            progress_end=progress_end, ramp=bool(guidance_ramp),
+            progress_definition="(initial_reverse_t - t) / max(1, initial_reverse_t)",
+            window_inclusive=True, initial_reverse_t=int(_t_loop_start),
+            requested_vina_inner_steps=int(vina_inner_steps),
+            requested_uff_inner_steps=int(uff_inner_steps),
+            vina_gradient_evaluations=0, uff_gradient_evaluations=0,
+            uff_candidate_refreshes=0, active_reverse_steps=[], per_step=[],
+            force_clamp="each expert elementwise; projected Vina uniformly bounded per pose; normalized forces re-clamped",
+            pcgrad_rule="project conflicting Vina force orthogonal to UFF per pose, uniformly bound Vina, preserve UFF",
+            norm_balanced_rule="per-pose expert RMS normalization then original elementwise clamp",
+        )
+        self._last_steering_metadata = steering_metadata
+
+        def extended_steering(coordinates, multiplier):
+            """Explicit expert budgets, reusing the original force definitions.
+
+            Interleaved V4/U8 is four V1->U2 blocks. Joint variants perform
+            min(V,U) simultaneous updates from common coordinates, followed by
+            the remaining single-expert updates. No force evaluation is reused
+            after a coordinate update. UFF candidates refresh immediately before
+            the first UFF force call, once per active reverse step as before.
+            """
+            v_steps = max(1, int(vina_inner_steps)) if use_vina else 0
+            u_steps = max(1, int(uff_inner_steps)) if use_uff else 0
+            state = {"uff_refreshed": False, "velocity": None}
+            momentum = float(uff_inner_step_momentum)
+
+            def vina_force(coords):
+                coords_req = coords.clone()
+                coords_in = coords_req[:, vina_perm_qb2rd, :] if vina_perm_qb2rd is not None else coords_req
+                with torch.enable_grad():
+                    _, grad = vina_model.score_and_gradient(coords_in)
+                if not isinstance(grad, torch.Tensor):
+                    grad = torch.as_tensor(grad, device=device, dtype=coords_in.dtype)
+                if grad.ndim == 2:
+                    grad = grad.unsqueeze(0)
+                if vina_perm_qb2rd is not None:
+                    grad_query = torch.zeros_like(coords_req)
+                    grad_query[:, vina_perm_qb2rd, :] = grad
+                else:
+                    grad_query = grad
+                steering_metadata["vina_gradient_evaluations"] += 1
+                return (-grad_query).detach().clamp_(-vina_clamp, vina_clamp)
+
+            def uff_force(coords):
+                if not state["uff_refreshed"]:
+                    with torch.no_grad():
+                        uff_model._refresh_nonbond_candidates(torch.cat([coords, pocket_coords_fixed], dim=1))
+                    state["uff_refreshed"] = True
+                    steering_metadata["uff_candidate_refreshes"] += 1
+                with torch.enable_grad():
+                    coords_req = coords.clone().detach().requires_grad_(True)
+                    energy = uff_model(torch.cat([coords_req, pocket_coords_fixed], dim=1))
+                    gradient, = torch.autograd.grad(energy.sum(), coords_req)
+                steering_metadata["uff_gradient_evaluations"] += 1
+                return (-gradient).detach().clamp_(-uff_clamp, uff_clamp)
+
+            def uff_update(force):
+                if momentum > 0.0:
+                    if state["velocity"] is None:
+                        state["velocity"] = torch.zeros_like(force)
+                    state["velocity"] = momentum * state["velocity"] + force
+                    return state["velocity"]
+                return force
+
+            v_scale = float(vina_guidance_scale) * multiplier
+            u_scale = float(uff_guidance_scale) * multiplier
+
+            def do_vina(coords, count):
+                for _ in range(count):
+                    coords = (coords + v_scale * vina_force(coords)).detach()
+                return coords
+
+            def do_uff(coords, count):
+                for _ in range(count):
+                    coords = (coords + u_scale * uff_update(uff_force(coords))).detach()
+                return coords
+
+            coords = coordinates.reshape(B, Nq, 3).contiguous().detach()
+            strategy = "sequential" if steering_strategy == "post_only" else steering_strategy
+            if strategy == "sequential":
+                if guidance_order == "uff_vina":
+                    coords = do_vina(do_uff(coords, u_steps), v_steps)
+                else:
+                    coords = do_uff(do_vina(coords, v_steps), u_steps)
+            elif strategy == "interleaved":
+                if v_steps == 0:
+                    coords = do_uff(coords, u_steps)
+                else:
+                    for index in range(v_steps):
+                        u_count = ((index + 1) * u_steps // v_steps) - (index * u_steps // v_steps)
+                        if guidance_order == "uff_vina":
+                            coords = do_vina(do_uff(coords, u_count), 1)
+                        else:
+                            coords = do_uff(do_vina(coords, 1), u_count)
+            else:
+                simultaneous = min(v_steps, u_steps)
+                for _ in range(simultaneous):
+                    force_v, force_u = vina_force(coords), uff_force(coords)
+                    if strategy == "pcgrad":
+                        dot = (force_v * force_u).sum(dim=(1, 2), keepdim=True)
+                        norm_u = force_u.square().sum(dim=(1, 2), keepdim=True).clamp_min(1e-12)
+                        conflicting = torch.minimum(dot, torch.zeros_like(dot)) / norm_u
+                        force_v = force_v - conflicting * force_u
+                        # Uniform bounding preserves the projected direction;
+                        # componentwise clipping could reintroduce conflict.
+                        largest_v = force_v.abs().amax(dim=(1, 2), keepdim=True).clamp_min(1e-12)
+                        force_v = force_v * (float(vina_clamp) / largest_v).clamp_max(1.0)
+                    elif strategy == "norm_balanced":
+                        rms_v = force_v.square().mean(dim=(1, 2), keepdim=True).sqrt().clamp_min(1e-8)
+                        rms_u = force_u.square().mean(dim=(1, 2), keepdim=True).sqrt().clamp_min(1e-8)
+                        force_v = (force_v / rms_v).clamp(-vina_clamp, vina_clamp)
+                        force_u = (force_u / rms_u).clamp(-uff_clamp, uff_clamp)
+                    coords = (coords + v_scale * force_v + u_scale * uff_update(force_u)).detach()
+                coords = do_vina(coords, v_steps - simultaneous)
+                coords = do_uff(coords, u_steps - simultaneous)
+            return coords.reshape(B * Nq, 3)
 
         # ---------- 메인 역과정 루프 ----------
         for t in reversed(range(_t_loop_start + 1)):
@@ -1890,6 +2138,7 @@ class DiffAlign(nn.Module):
                     self_condition_scale=self_condition_scale,
                 )
             else:
+                stage1_cache = {} if not self.training else None
                 pred_u = self(
                     cur_q,
                     rb,
@@ -1898,6 +2147,7 @@ class DiffAlign(nn.Module):
                     x_self_cond=x0_self_cond,
                     return_sc_debug=False,
                     self_condition_scale=self_condition_scale,
+                    _stage1_cache=stage1_cache,
                 )
                 pred_c = self(
                     cur_q,
@@ -1908,6 +2158,7 @@ class DiffAlign(nn.Module):
                     return_sc_debug=(trajectory_steps is not None),
                     debug_sc_graph_index=debug_traj_graph_index,
                     self_condition_scale=self_condition_scale,
+                    _stage1_cache=stage1_cache,
                 )
                 pred_hat_merged = pred_u + cfg_scale * (pred_c - pred_u)
 
@@ -1947,6 +2198,7 @@ class DiffAlign(nn.Module):
                         self_condition_scale=self_condition_scale,
                     )
                 else:
+                    stage1_cache = {} if not self.training else None
                     pred_u2 = self(
                         cur_q,
                         rb,
@@ -1954,6 +2206,7 @@ class DiffAlign(nn.Module):
                         condition=False,
                         x_self_cond=x0_self_cond,
                         self_condition_scale=self_condition_scale,
+                        _stage1_cache=stage1_cache,
                     )
                     pred_c2 = self(
                         cur_q,
@@ -1962,6 +2215,7 @@ class DiffAlign(nn.Module):
                         condition=True,
                         x_self_cond=x0_self_cond,
                         self_condition_scale=self_condition_scale,
+                        _stage1_cache=stage1_cache,
                     )
                     pred_hat2_merged = pred_u2 + cfg_scale * (pred_c2 - pred_u2)
 
@@ -1987,7 +2241,7 @@ class DiffAlign(nn.Module):
                 x0_fused = x0_pred
 
             # 5) Physics Guidance (Steering on x0_fused)
-            sigma_t = float(sig_t.item())
+            sigma_t = sigma_values[t]
             gate_t = (max(0.0, min(1.0, 1.0 - sigma_t))) ** float(snr_gate_gamma)
 
             x0_star = x0_fused
@@ -2030,170 +2284,242 @@ class DiffAlign(nn.Module):
                         f"h={float(h2.sqrt()):.3f}"
                     )
 
-            # 5-1) Vina Steering
-            if (
-                use_vina
-                and guidance_order != "uff_vina"
-                and (t / max(1, T - 1)) >= uff_start_ratio
-                and gate_t > 0.0
-            ):
-                coords_q0_v = x0_star.reshape(B, Nq, 3).contiguous().detach()
-                coords_q_v = coords_q0_v.clone()
+            # Extended controls use reverse-loop progress (0 noisy -> 1 clean).
+            # Default sequential/window/ramp values take the untouched legacy
+            # physics path below; no extra floating-point operation touches it.
+            progress = (_t_loop_start - t) / max(1, _t_loop_start)
+            legacy_active = ((t / max(1, T - 1)) >= uff_start_ratio and gate_t > 0.0)
+            in_window = progress_start <= progress <= progress_end
+            multiplier = (max(0.0, min(1.0, (progress - progress_start) / (progress_end - progress_start)))
+                          if bool(guidance_ramp) else 1.0)
+            extended_active = (legacy_active and in_window and multiplier > 0.0
+                               and (steering_strategy != "post_only" or t == 0))
+            before_vina = steering_metadata["vina_gradient_evaluations"]
+            before_uff = steering_metadata["uff_gradient_evaluations"]
+            if advanced_guidance:
+                if extended_active and (use_vina or use_uff):
+                    x0_star = extended_steering(x0_star, multiplier)
+                    if return_debug_trajectory and use_uff:
+                        with torch.no_grad():
+                            uff_energy_step = uff_model(torch.cat([
+                                x0_star.reshape(B, Nq, 3), pocket_coords_fixed], dim=1)).reshape(-1).detach()
+            else:
+                # 5-1) Vina Steering
+                if (
+                    use_vina
+                    and guidance_order != "uff_vina"
+                    and (t / max(1, T - 1)) >= uff_start_ratio
+                    and gate_t > 0.0
+                ):
+                    coords_q0_v = x0_star.reshape(B, Nq, 3).contiguous().detach()
+                    coords_q_v = coords_q0_v.clone()
 
-                inner_v = max(1, int(vina_inner_steps))
-                # step_v = (float(vina_guidance_scale) * gate_t) / float(inner_v)
+                    inner_v = max(1, int(vina_inner_steps))
+                    # step_v = (float(vina_guidance_scale) * gate_t) / float(inner_v)
 
-                for _ in range(inner_v):
-                    coords_req = coords_q_v.clone()
-                    coords_in = coords_req[:, vina_perm_qb2rd, :] if vina_perm_qb2rd is not None else coords_req
+                    for vina_inner_iteration in range(inner_v):
+                        coords_req = coords_q_v.clone()
+                        coords_in = coords_req[:, vina_perm_qb2rd, :] if vina_perm_qb2rd is not None else coords_req
                     
-                    with torch.enable_grad():
-                        score, grad = vina_model.score_and_gradient(coords_in)
-
-                    if not isinstance(grad, torch.Tensor):
-                        grad = torch.as_tensor(grad, device=device, dtype=coords_in.dtype)
-                    if grad.ndim == 2: grad = grad.unsqueeze(0)
-
-                    if vina_perm_qb2rd is not None:
-                        grad_q_v = torch.zeros_like(coords_req)
-                        grad_q_v[:, vina_perm_qb2rd, :] = grad
-                    else:
-                        grad_q_v = grad
-
-                    forces_v = (-grad_q_v).detach().clamp_(-vina_clamp, vina_clamp)
-                    coords_q_v = (coords_q_v + vina_guidance_scale * forces_v).detach()
-
-                # Apply Vina result
-                x0_star = coords_q_v.reshape(B * Nq, 3)
-
-                if debug_log:
-                    print(f"[Vina] t={t} ForceNorm={forces_v.norm(dim=-1).mean():.3f}")
-
-            # 5-2) Shape/Color Gaussian-overlap Tanimoto Steering
-            if use_tanimoto and (t / max(1, T - 1)) >= uff_start_ratio and gate_t > 0.0:
-                coords_q_sc = x0_star.reshape(B, Nq, 3).contiguous().detach()
-
-                if use_shape_tani:
-                    inner_shape = max(1, int(shape_tani_inner_steps))
-                    for _ in range(inner_shape):
                         with torch.enable_grad():
-                            coords_req = coords_q_sc.clone().detach().requires_grad_(True)
-                            tani_out = gaussian_shape_color_tanimoto(
-                                query_pos=coords_req,
-                                ref_pos=ref_coords_fixed,
-                                query_atomic_numbers=query_atomic_numbers,
-                                ref_atomic_numbers=ref_atomic_numbers,
-                                sigma_scale=float(tani_sigma_scale),
-                            )
-                            shape_t = tani_out["shape_tanimoto"]
-                            grad_shape, = torch.autograd.grad(shape_t.sum(), coords_req)
+                            score, grad = vina_model.score_and_gradient(coords_in)
 
-                        forces_shape = grad_shape.detach().clamp_(-tani_clamp, tani_clamp)
-                        coords_q_sc = (coords_q_sc + float(shape_tani_guidance_scale) * forces_shape).detach()
+                        if not isinstance(grad, torch.Tensor):
+                            grad = torch.as_tensor(grad, device=device, dtype=coords_in.dtype)
+                        if grad.ndim == 2: grad = grad.unsqueeze(0)
+
+                        if vina_perm_qb2rd is not None:
+                            grad_q_v = torch.zeros_like(coords_req)
+                            grad_q_v[:, vina_perm_qb2rd, :] = grad
+                        else:
+                            grad_q_v = grad
+
+                        if vina_update_mode == "se3_torsion":
+                            updated_rdkit, vina_info = se3_torsion_vina_update(
+                                coords_in, grad, vina_torsion_plan, float(vina_guidance_scale), trace=True)
+                            if vina_perm_qb2rd is not None:
+                                coords_q_v = coords_req.clone()
+                                coords_q_v[:, vina_perm_qb2rd, :] = updated_rdkit
+                            else:
+                                coords_q_v = updated_rdkit
+                            vina_info.update(reverse_t=int(t), inner_iteration=vina_inner_iteration)
+                            self._last_vina_optimizer_trace.append(vina_info)
+                            if debug_log:
+                                forces_v = (coords_q_v-coords_req)/float(vina_guidance_scale)
+                        else:
+                            forces_v = (-grad_q_v).detach().clamp_(-vina_clamp, vina_clamp)
+                            coords_q_v = (coords_q_v + vina_guidance_scale * forces_v).detach()
+
+                    # Apply Vina result
+                    x0_star = coords_q_v.reshape(B * Nq, 3)
 
                     if debug_log:
-                        print(f"[ShapeTani] t={t} ForceNorm={forces_shape.norm(dim=-1).mean():.3f}")
+                        print(f"[Vina] t={t} ForceNorm={forces_v.norm(dim=-1).mean():.3f}")
 
-                if use_color_tani:
-                    inner_color = max(1, int(color_tani_inner_steps))
-                    for _ in range(inner_color):
-                        with torch.enable_grad():
-                            coords_req = coords_q_sc.clone().detach().requires_grad_(True)
-                            tani_out = gaussian_shape_color_tanimoto(
-                                query_pos=coords_req,
-                                ref_pos=ref_coords_fixed,
-                                query_atomic_numbers=query_atomic_numbers,
-                                ref_atomic_numbers=ref_atomic_numbers,
-                                sigma_scale=float(tani_sigma_scale),
-                            )
-                            color_t = tani_out["color_tanimoto"]
-                            grad_color, = torch.autograd.grad(color_t.sum(), coords_req)
+                # 5-2) Shape/Color Gaussian-overlap Tanimoto Steering
+                if use_tanimoto and (t / max(1, T - 1)) >= uff_start_ratio and gate_t > 0.0:
+                    coords_q_sc = x0_star.reshape(B, Nq, 3).contiguous().detach()
 
-                        forces_color = grad_color.detach().clamp_(-tani_clamp, tani_clamp)
-                        coords_q_sc = (coords_q_sc + float(color_tani_guidance_scale) * forces_color).detach()
+                    if use_shape_tani:
+                        inner_shape = max(1, int(shape_tani_inner_steps))
+                        for _ in range(inner_shape):
+                            with torch.enable_grad():
+                                coords_req = coords_q_sc.clone().detach().requires_grad_(True)
+                                tani_out = gaussian_shape_color_tanimoto(
+                                    query_pos=coords_req,
+                                    ref_pos=ref_coords_fixed,
+                                    query_atomic_numbers=query_atomic_numbers,
+                                    ref_atomic_numbers=ref_atomic_numbers,
+                                    sigma_scale=float(tani_sigma_scale),
+                                )
+                                shape_t = tani_out["shape_tanimoto"]
+                                grad_shape, = torch.autograd.grad(shape_t.sum(), coords_req)
+
+                            forces_shape = grad_shape.detach().clamp_(-tani_clamp, tani_clamp)
+                            coords_q_sc = (coords_q_sc + float(shape_tani_guidance_scale) * forces_shape).detach()
+
+                        if debug_log:
+                            print(f"[ShapeTani] t={t} ForceNorm={forces_shape.norm(dim=-1).mean():.3f}")
+
+                    if use_color_tani:
+                        inner_color = max(1, int(color_tani_inner_steps))
+                        for _ in range(inner_color):
+                            with torch.enable_grad():
+                                coords_req = coords_q_sc.clone().detach().requires_grad_(True)
+                                tani_out = gaussian_shape_color_tanimoto(
+                                    query_pos=coords_req,
+                                    ref_pos=ref_coords_fixed,
+                                    query_atomic_numbers=query_atomic_numbers,
+                                    ref_atomic_numbers=ref_atomic_numbers,
+                                    sigma_scale=float(tani_sigma_scale),
+                                )
+                                color_t = tani_out["color_tanimoto"]
+                                grad_color, = torch.autograd.grad(color_t.sum(), coords_req)
+
+                            forces_color = grad_color.detach().clamp_(-tani_clamp, tani_clamp)
+                            coords_q_sc = (coords_q_sc + float(color_tani_guidance_scale) * forces_color).detach()
+
+                        if debug_log:
+                            print(f"[ColorTani] t={t} ForceNorm={forces_color.norm(dim=-1).mean():.3f}")
+
+                    x0_star = coords_q_sc.reshape(B * Nq, 3)
+
+                # 5-3) UFF Steering (마지막 단계)
+                if use_uff and (t / max(1, T - 1)) >= uff_start_ratio and gate_t > 0.0:
+                    coords_q0 = x0_star.reshape(B, Nq, 3).contiguous().detach()
+                    coords_0 = torch.cat([coords_q0, pocket_coords_fixed], dim=1)
+
+                    with torch.no_grad():
+                        uff_model._refresh_nonbond_candidates(coords_0)
+
+                    coords_q = coords_q0.clone()
+                    inner = max(1, int(uff_inner_steps))
+                    momentum = float(uff_inner_step_momentum)
+                    uff_velocity = torch.zeros_like(coords_q) if momentum > 0.0 else None
+
+                    if uff_update_mode == "armijo":
+                        block = dict(reverse_t=int(t), mode="armijo", scope=uff_scope, iterations=[],
+                                     requested_inner_steps=inner, coordinate_dtype=str(coords_q.dtype),
+                                     energy_dtype="torch.float64", pocket_fixed=True,
+                                     receptor_uff_atoms=int(pocket_coords_fixed.shape[1]),
+                                     potential=("direct ligand-internal UFF only; no receptor parameters or interactions"
+                                                if uff_scope == "ligand" else
+                                                "direct UFF query-internal plus query-pocket; no pocket constant"))
+                        for iteration in range(inner):
+                            coords_q, info = armijo_uff_update(
+                                uff_model, coords_q, pocket_coords_fixed,
+                                initial_alpha=float(uff_guidance_scale), force_clip=float(uff_clamp),
+                                trust_radius=float(uff_armijo_trust_radius), shrink=float(uff_armijo_shrink),
+                                c1=float(uff_armijo_c1), max_trials=int(uff_armijo_max_trials),
+                                trace=bool(uff_armijo_trace))
+                            info['inner_iteration'] = iteration
+                            block['iterations'].append(info)
+                        self._last_uff_optimizer_trace.append(block)
+                    else:
+                        # Preserve the historical floating-point operations exactly.
+                        for _ in range(inner):
+                            with torch.enable_grad():
+                                coords_q_req = coords_q.clone().detach().requires_grad_(True)
+                                coords_cat = torch.cat([coords_q_req, pocket_coords_fixed], dim=1)
+                                E_b = uff_model(coords_cat)
+                                if E_b.ndim == 0: E_b = E_b.unsqueeze(0)
+                                grad_q, = torch.autograd.grad(E_b.sum(), coords_q_req)
+
+                            forces_q = (-grad_q).detach().clamp_(-uff_clamp, uff_clamp)
+                            if uff_velocity is not None:
+                                uff_velocity = momentum * uff_velocity + forces_q
+                                step_update = uff_velocity
+                            else:
+                                step_update = forces_q
+                            coords_q = (coords_q + uff_guidance_scale * step_update).detach()
+
+                    # Apply UFF result
+                    if return_debug_trajectory:
+                        with torch.no_grad():
+                            coords_cat_final = torch.cat([coords_q, pocket_coords_fixed], dim=1)
+                            uff_energy_step = uff_model(coords_cat_final)
+                            if uff_energy_step.ndim == 0:
+                                uff_energy_step = uff_energy_step.unsqueeze(0)
+                            uff_energy_step = uff_energy_step.reshape(-1).detach()
+                    x0_star = coords_q.reshape(B * Nq, 3)
 
                     if debug_log:
-                        print(f"[ColorTani] t={t} ForceNorm={forces_color.norm(dim=-1).mean():.3f}")
+                        if uff_update_mode == "legacy":
+                            print(f"[UFF] t={t} ForceNorm={forces_q.norm(dim=-1).mean():.3f}")
+                        else:
+                            print(f"[UFF Armijo] t={t} accepted={sum(i['accepted'] for i in block['iterations'])}")
 
-                x0_star = coords_q_sc.reshape(B * Nq, 3)
+                # Optional order ablation: apply UFF before VinaSF.
+                if (
+                    use_vina
+                    and guidance_order == "uff_vina"
+                    and (t / max(1, T - 1)) >= uff_start_ratio
+                    and gate_t > 0.0
+                ):
+                    coords_q0_v = x0_star.reshape(B, Nq, 3).contiguous().detach()
+                    coords_q_v = coords_q0_v.clone()
 
-            # 5-3) UFF Steering (마지막 단계)
-            if use_uff and (t / max(1, T - 1)) >= uff_start_ratio and gate_t > 0.0:
-                coords_q0 = x0_star.reshape(B, Nq, 3).contiguous().detach()
-                coords_0 = torch.cat([coords_q0, pocket_coords_fixed], dim=1)
+                    inner_v = max(1, int(vina_inner_steps))
+                    for _ in range(inner_v):
+                        coords_req = coords_q_v.clone()
+                        coords_in = coords_req[:, vina_perm_qb2rd, :] if vina_perm_qb2rd is not None else coords_req
 
-                with torch.no_grad():
-                    uff_model._refresh_nonbond_candidates(coords_0)
+                        with torch.enable_grad():
+                            score, grad = vina_model.score_and_gradient(coords_in)
 
-                coords_q = coords_q0.clone()
-                inner = max(1, int(uff_inner_steps))
-                momentum = float(uff_inner_step_momentum)
-                uff_velocity = torch.zeros_like(coords_q) if momentum > 0.0 else None
+                        if not isinstance(grad, torch.Tensor):
+                            grad = torch.as_tensor(grad, device=device, dtype=coords_in.dtype)
+                        if grad.ndim == 2:
+                            grad = grad.unsqueeze(0)
 
-                for _ in range(inner):
-                    with torch.enable_grad():
-                        coords_q_req = coords_q.clone().detach().requires_grad_(True)
-                        coords_cat = torch.cat([coords_q_req, pocket_coords_fixed], dim=1)
-                        E_b = uff_model(coords_cat)
-                        if E_b.ndim == 0: E_b = E_b.unsqueeze(0)
-                        grad_q, = torch.autograd.grad(E_b.sum(), coords_q_req)
+                        if vina_perm_qb2rd is not None:
+                            grad_q_v = torch.zeros_like(coords_req)
+                            grad_q_v[:, vina_perm_qb2rd, :] = grad
+                        else:
+                            grad_q_v = grad
 
-                    forces_q = (-grad_q).detach().clamp_(-uff_clamp, uff_clamp)
-                    if uff_velocity is not None:
-                        uff_velocity = momentum * uff_velocity + forces_q
-                        step_update = uff_velocity
-                    else:
-                        step_update = forces_q
-                    coords_q = (coords_q + uff_guidance_scale * step_update).detach()
+                        forces_v = (-grad_q_v).detach().clamp_(-vina_clamp, vina_clamp)
+                        coords_q_v = (coords_q_v + vina_guidance_scale * forces_v).detach()
 
-                # Apply UFF result
-                with torch.no_grad():
-                    coords_cat_final = torch.cat([coords_q, pocket_coords_fixed], dim=1)
-                    uff_energy_step = uff_model(coords_cat_final)
-                    if uff_energy_step.ndim == 0:
-                        uff_energy_step = uff_energy_step.unsqueeze(0)
-                    uff_energy_step = uff_energy_step.reshape(-1).detach()
-                x0_star = coords_q.reshape(B * Nq, 3)
-                
-                if debug_log:
-                    print(f"[UFF] t={t} ForceNorm={forces_q.norm(dim=-1).mean():.3f}")
+                    x0_star = coords_q_v.reshape(B * Nq, 3)
 
-            # Optional order ablation: apply UFF before VinaSF.
-            if (
-                use_vina
-                and guidance_order == "uff_vina"
-                and (t / max(1, T - 1)) >= uff_start_ratio
-                and gate_t > 0.0
-            ):
-                coords_q0_v = x0_star.reshape(B, Nq, 3).contiguous().detach()
-                coords_q_v = coords_q0_v.clone()
+                    if debug_log:
+                        print(f"[Vina-after-UFF] t={t} ForceNorm={forces_v.norm(dim=-1).mean():.3f}")
 
-                inner_v = max(1, int(vina_inner_steps))
-                for _ in range(inner_v):
-                    coords_req = coords_q_v.clone()
-                    coords_in = coords_req[:, vina_perm_qb2rd, :] if vina_perm_qb2rd is not None else coords_req
-
-                    with torch.enable_grad():
-                        score, grad = vina_model.score_and_gradient(coords_in)
-
-                    if not isinstance(grad, torch.Tensor):
-                        grad = torch.as_tensor(grad, device=device, dtype=coords_in.dtype)
-                    if grad.ndim == 2:
-                        grad = grad.unsqueeze(0)
-
-                    if vina_perm_qb2rd is not None:
-                        grad_q_v = torch.zeros_like(coords_req)
-                        grad_q_v[:, vina_perm_qb2rd, :] = grad
-                    else:
-                        grad_q_v = grad
-
-                    forces_v = (-grad_q_v).detach().clamp_(-vina_clamp, vina_clamp)
-                    coords_q_v = (coords_q_v + vina_guidance_scale * forces_v).detach()
-
-                x0_star = coords_q_v.reshape(B * Nq, 3)
-
-                if debug_log:
-                    print(f"[Vina-after-UFF] t={t} ForceNorm={forces_v.norm(dim=-1).mean():.3f}")
+                if legacy_active:
+                    if use_vina:
+                        steering_metadata["vina_gradient_evaluations"] += max(1, int(vina_inner_steps))
+                    if use_uff:
+                        steering_metadata["uff_gradient_evaluations"] += max(1, int(uff_inner_steps))
+                        steering_metadata["uff_candidate_refreshes"] += 1
+            calls_vina = steering_metadata["vina_gradient_evaluations"] - before_vina
+            calls_uff = steering_metadata["uff_gradient_evaluations"] - before_uff
+            if calls_vina or calls_uff:
+                steering_metadata["active_reverse_steps"].append(int(t))
+            steering_metadata["per_step"].append(dict(
+                t=int(t), progress=progress,
+                scale_multiplier=(multiplier if extended_active else 0.0) if advanced_guidance else 1.0,
+                vina_gradient_evaluations=calls_vina, uff_gradient_evaluations=calls_uff))
 
             if use_self_condition and bool(self_condition_use_steered_x0):
                 x0_self_cond = x0_star.detach()
@@ -2271,10 +2597,7 @@ class DiffAlign(nn.Module):
 
                 # 7) Noise Addition (Langevin Dynamics / Standard DDPM sampling)
                 if t > 0:
-                    var_t = self.posterior_variance[t]
-                    if noise_temperature != 1.0:
-                        var_t = (noise_temperature ** 2) * var_t
-                    var_t = max(float(var_t), 1e-20)
+                    var_t = max(variance_values[t], 1e-20)
 
                     noise = torch.randn_like(x_t)
                     x_t = x_mean + math.sqrt(var_t) * noise
@@ -2307,6 +2630,13 @@ class DiffAlign(nn.Module):
         pocket_mols=None,
         uff_guidance_scale: float = 0.0,
         uff_inner_steps: int = 8,
+        uff_update_mode: str = "legacy",
+        uff_scope: str = "complex",
+        uff_armijo_trust_radius: float = 0.02,
+        uff_armijo_shrink: float = 0.5,
+        uff_armijo_c1: float = 1e-4,
+        uff_armijo_max_trials: int = 16,
+        uff_armijo_trace: bool = False,
         uff_clamp: float = 1.0,
         uff_start_ratio: float = 0.0,
         snr_gate_gamma: float = 1.0,
@@ -2318,6 +2648,7 @@ class DiffAlign(nn.Module):
         vina_inner_steps: int = 1,
         vina_clamp: float = 1.0,
         vina_perm_qb2rd=None,
+        vina_update_mode: str = "cartesian",
         shape_tani_guidance_scale: float = 0.0,
         color_tani_guidance_scale: float = 0.0,
         shape_tani_inner_steps: int = 1,
@@ -2341,6 +2672,13 @@ class DiffAlign(nn.Module):
             pocket_mols=pocket_mols,
             uff_guidance_scale=uff_guidance_scale,
             uff_inner_steps=uff_inner_steps,
+            uff_update_mode=uff_update_mode,
+            uff_scope=uff_scope,
+            uff_armijo_trust_radius=uff_armijo_trust_radius,
+            uff_armijo_shrink=uff_armijo_shrink,
+            uff_armijo_c1=uff_armijo_c1,
+            uff_armijo_max_trials=uff_armijo_max_trials,
+            uff_armijo_trace=uff_armijo_trace,
             uff_clamp=uff_clamp,
             uff_start_ratio=uff_start_ratio,
             snr_gate_gamma=snr_gate_gamma,
@@ -2352,6 +2690,7 @@ class DiffAlign(nn.Module):
             vina_inner_steps=vina_inner_steps,
             vina_clamp=vina_clamp,
             vina_perm_qb2rd=vina_perm_qb2rd,
+            vina_update_mode=vina_update_mode,
             shape_tani_guidance_scale=shape_tani_guidance_scale,
             color_tani_guidance_scale=color_tani_guidance_scale,
             shape_tani_inner_steps=shape_tani_inner_steps,

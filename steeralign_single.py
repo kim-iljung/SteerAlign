@@ -12,38 +12,29 @@ The script writes a multi-pose SDF containing SteerAlign-generated query poses.
 from __future__ import annotations
 
 import argparse
+import io
+import math
 import shutil
 from pathlib import Path
-from typing import Optional
 
+import numpy as np
 import torch
 from rdkit import Chem, RDLogger
-from rdkit.Chem import AllChem, rdMolAlign
-from rdkit.Geometry import Point3D
+from rdkit.Chem import AllChem
 from torch_geometric.data import Batch, Data
 
-from models.epsnet.diffusion import DiffAlign
 from pocket_crop import crop_receptor_to_ligand_residues
 from receptor_pdb import load_pdb_mol_safely
-from utils.chem import set_rdmol_positions
+from utils.checkpoint_metadata import load_diffalign_checkpoint
+from utils.chem import receptor_frame_rmsd, set_rdmol_positions
+from utils.runtime import configure_runtime
+from vinasf_torch import VinaSFTorch
 
 
 RDLogger.DisableLog("rdApp.*")
 
 
-DROP_SUFFIXES = {
-    "betas",
-    "alphas",
-    "alphas_cumprod",
-    "alphas_cumprod_prev",
-    "sqrt_alphas",
-    "sqrt_alphas_cumprod",
-    "sqrt_one_minus_alphas_cumprod",
-    "posterior_variance",
-    "posterior_mean_coef1",
-    "posterior_mean_coef2",
-    "snr_weights",
-}
+DEFAULT_CHECKPOINT = Path(__file__).resolve().parent / "checkpoints" / "steeralign_250.pt"
 
 
 def parse_args() -> argparse.Namespace:
@@ -51,33 +42,34 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--query", required=True, type=Path, help="Query ligand SDF.")
     parser.add_argument("--reference", required=True, type=Path, help="Reference ligand SDF.")
     parser.add_argument("--receptor", required=True, type=Path, help="Receptor or pocket PDB.")
-    parser.add_argument("--checkpoint", required=True, type=Path, help="Trained SteerAlign checkpoint.")
+    parser.add_argument("--checkpoint", default=DEFAULT_CHECKPOINT, type=Path, help="Trained SteerAlign checkpoint.")
     parser.add_argument(
         "--ground-truth",
         type=Path,
         default=None,
-        help="Optional SDF used only for RMSD reporting. For DISCO examples, this is the query crystal pose.",
+        help="Query crystal pose in the same receptor frame. Only used to report heavy-atom RMSD without fitting.",
     )
     parser.add_argument("--out-dir", type=Path, default=Path("aligned_output"))
     parser.add_argument("--num-samples", type=int, default=20)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--device", default="cuda", help="'cuda', 'cpu', or a torch device string.")
 
-    parser.add_argument("--vina-guidance-scale", type=float, default=0.05)
-    parser.add_argument("--vina-inner-steps", type=int, default=4)
-    parser.add_argument("--uff-guidance-scale", type=float, default=0.05)
-    parser.add_argument("--uff-inner-steps", type=int, default=8)
+    parser.add_argument("--vina-guidance-scale", type=float, default=0.1)
+    parser.add_argument("--vina-inner-steps", type=int, default=8)
+    parser.add_argument("--vina-update-mode", choices=["se3_torsion", "cartesian"], default="se3_torsion")
+    parser.add_argument("--uff-guidance-scale", type=float, default=0.01)
+    parser.add_argument("--uff-inner-steps", type=int, default=16)
     parser.add_argument("--guidance-order", choices=["vina_tani_uff", "uff_vina"], default="vina_tani_uff")
 
-    parser.add_argument("--use-self-condition", type=int, choices=[0, 1], default=1)
+    parser.add_argument("--use-self-condition", type=int, choices=[0, 1], default=0)
     parser.add_argument("--self-condition-use-steered-x0", type=int, choices=[0, 1], default=1)
     parser.add_argument("--self-condition-scale", type=float, default=1.0)
 
-    parser.add_argument("--use-harmonic-prior", type=int, choices=[0, 1], default=1)
+    parser.add_argument("--use-harmonic-prior", type=int, choices=[0, 1], default=0)
     parser.add_argument("--harmonic-spring-k", type=float, default=10.0)
     parser.add_argument("--harmonic-langevin-steps", type=int, default=50)
 
-    parser.add_argument("--noise-temperature", type=float, default=1.0)
+    parser.add_argument("--noise-temperature", type=float, default=0.5)
     parser.add_argument("--cfg-scale", type=float, default=1.0)
     parser.add_argument("--transition-mode", choices=["ddpm", "vpsde"], default="ddpm")
     parser.add_argument("--pocket-residue-cutoff", type=float, default=6.0)
@@ -90,31 +82,22 @@ def require_file(path: Path) -> None:
         raise FileNotFoundError(path)
 
 
-def load_first_sdf(path: Path, *, sanitize: bool = False, remove_hs: bool = True) -> Chem.Mol:
+def load_first_sdf(path: Path) -> Chem.Mol:
     require_file(path)
-    supplier = Chem.SDMolSupplier(str(path), sanitize=sanitize, removeHs=remove_hs)
+    supplier = Chem.SDMolSupplier(str(path), sanitize=True, removeHs=True)
     for mol in supplier:
-        if mol is not None and mol.GetNumConformers() > 0:
-            return prepare_ligand_mol(mol)
+        if mol is not None and mol.GetNumAtoms() and mol.GetNumConformers():
+            return mol
     raise ValueError(f"No valid 3D molecule found in {path}")
 
 
-def remove_all_hydrogens(mol: Chem.Mol) -> Chem.Mol:
-    rw_mol = Chem.RWMol(Chem.Mol(mol))
-    hydrogen_indices = [atom.GetIdx() for atom in rw_mol.GetAtoms() if atom.GetAtomicNum() == 1]
-    for idx in reversed(hydrogen_indices):
-        rw_mol.RemoveAtom(idx)
-    out = rw_mol.GetMol()
-    out.UpdatePropertyCache(strict=False)
-    Chem.SanitizeMol(out, catchErrors=True)
-    return out
-
-
-def prepare_ligand_mol(mol: Chem.Mol) -> Chem.Mol:
-    mol = remove_all_hydrogens(mol)
-    if mol.GetNumAtoms() == 0 or mol.GetNumConformers() == 0:
-        raise ValueError("Ligand is empty or has no conformer after hydrogen removal")
-    return mol
+def query_topology(path: Path) -> Chem.Mol:
+    """Use the same SMILES-only input and zero conformer as the evaluation worker."""
+    query = Chem.MolFromSmiles(Chem.MolToSmiles(load_first_sdf(path)))
+    if query is None or any(atom.GetAtomicNum() <= 1 for atom in query.GetAtoms()):
+        raise ValueError(f"Expected a heavy-atom query ligand in {path}")
+    query.AddConformer(Chem.Conformer(query.GetNumAtoms()))
+    return query
 
 
 def prepare_receptor_mol(receptor_path: Path) -> Chem.Mol:
@@ -122,7 +105,7 @@ def prepare_receptor_mol(receptor_path: Path) -> Chem.Mol:
     receptor = load_pdb_mol_safely(receptor_path, sanitize=False, removeHs=True)
     if receptor is None or receptor.GetNumAtoms() == 0 or receptor.GetNumConformers() == 0:
         raise ValueError(f"Could not load receptor PDB: {receptor_path}")
-    return remove_all_hydrogens(receptor)
+    return receptor
 
 
 def bond_type_to_int(bond: Chem.Bond) -> int:
@@ -163,45 +146,44 @@ def mol_to_graph_data_obj(mol: Chem.Mol) -> Data:
     return data
 
 
-def shift_mol_positions(mol: Chem.Mol, shift: torch.Tensor) -> Chem.Mol:
+def shift_mol_positions(mol: Chem.Mol, center: np.ndarray) -> Chem.Mol:
     out = Chem.Mol(mol)
-    conf = out.GetConformer(0)
-    sx, sy, sz = [float(x) for x in shift.tolist()]
-    for idx in range(out.GetNumAtoms()):
-        pos = conf.GetAtomPosition(idx)
-        conf.SetAtomPosition(idx, Point3D(pos.x - sx, pos.y - sy, pos.z - sz))
+    conf = out.GetConformer()
+    for idx, pos in enumerate(conf.GetPositions()):
+        conf.SetAtomPosition(idx, pos - center)
     return out
 
 
-def extract_state_dict(obj):
-    if isinstance(obj, dict):
-        for key in ("state_dict", "model", "module", "net"):
-            if key in obj and isinstance(obj[key], dict):
-                return obj[key]
-    return obj
+def sdf_roundtrip(poses: list[Chem.Mol]) -> list[Chem.Mol]:
+    """Evaluate the coordinates at the precision used in the output SDF."""
+    sdf = io.StringIO()
+    with Chem.SDWriter(sdf) as writer:
+        writer.SetKekulize(True)
+        for pose in poses:
+            writer.write(pose)
+    encoded = io.BytesIO(sdf.getvalue().encode())
+    reloaded = list(Chem.ForwardSDMolSupplier(encoded, sanitize=False, removeHs=True))
+    if len(reloaded) != len(poses) or any(mol is None for mol in reloaded):
+        raise ValueError("Failed to read back all generated poses")
+    return reloaded
 
 
-def load_checkpoint(model: DiffAlign, checkpoint: Path) -> None:
-    require_file(checkpoint)
-    state_dict = extract_state_dict(torch.load(str(checkpoint), map_location="cpu"))
-    if not isinstance(state_dict, dict):
-        raise ValueError(f"Unsupported checkpoint format: {checkpoint}")
-
-    cleaned = {}
-    model_state = model.state_dict()
-    for key, value in state_dict.items():
-        key = key.removeprefix("module.")
-        if key.split(".")[-1] in DROP_SUFFIXES:
-            continue
-        if key in model_state and hasattr(value, "shape") and tuple(value.shape) != tuple(model_state[key].shape):
-            continue
-        cleaned[key] = value
-
-    missing, unexpected = model.load_state_dict(cleaned, strict=False)
-    if missing:
-        print(f"[WARN] missing checkpoint keys: {len(missing)}")
-    if unexpected:
-        print(f"[WARN] unexpected checkpoint keys: {len(unexpected)}")
+def rank_poses(poses: list[Chem.Mol], pocket: Chem.Mol, device: torch.device) -> int:
+    """Rank by ascending VinaSF energy, breaking ties by generation order."""
+    if len(poses) == 1:
+        return 0
+    scorer = VinaSFTorch.from_rdkit(pocket, poses[0]).to(device)
+    positions = np.stack([mol.GetConformer().GetPositions() for mol in poses])
+    coords = torch.as_tensor(positions, dtype=scorer.ligand.pose_heavy_atoms_coords.dtype, device=device)
+    with torch.no_grad():
+        scores = scorer.score(coords).reshape(-1).cpu().tolist()
+    if len(scores) != len(poses) or not all(map(math.isfinite, scores)):
+        raise ValueError("Invalid VinaSF scores")
+    ranking = sorted(range(len(poses)), key=lambda i: (scores[i], i))
+    for rank, idx in enumerate(ranking, 1):
+        poses[idx].SetProp("VinaSF_Energy", str(scores[idx]))
+        poses[idx].SetIntProp("VinaSF_Rank", rank)
+    return ranking[0]
 
 
 def choose_device(device_arg: str) -> torch.device:
@@ -216,26 +198,23 @@ def write_pymol_script(out_dir: Path) -> None:
 load receptor.pdb, receptor
 load reference.sdf, reference_ligand
 load steeralign_poses.sdf, steeralign_poses
+load selected.sdf, selected_pose
 
 hide everything
 show cartoon, receptor
 show sticks, reference_ligand
 show sticks, steeralign_poses
+show sticks, selected_pose
+disable steeralign_poses
 color gray80, receptor
 color cyan, reference_ligand
 color orange, steeralign_poses
+color orange, selected_pose
 set stick_radius, 0.18
 set cartoon_transparency, 0.35
-zoom reference_ligand or steeralign_poses, 8
+zoom reference_ligand or selected_pose, 8
 """
     (out_dir / "view_alignment.pml").write_text(script, encoding="utf-8")
-
-
-def best_rmsd(mol: Chem.Mol, ref: Chem.Mol) -> Optional[float]:
-    try:
-        return float(rdMolAlign.GetBestRMS(Chem.RemoveHs(mol), Chem.RemoveHs(ref)))
-    except Exception:
-        return None
 
 
 def main() -> None:
@@ -243,16 +222,16 @@ def main() -> None:
     if args.num_samples <= 0:
         raise ValueError("--num-samples must be positive")
 
-    torch.manual_seed(args.seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(args.seed)
-
+    configure_runtime(seed=args.seed, deterministic=False, num_threads=2)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     device = choose_device(args.device)
-    query_mol = load_first_sdf(args.query, sanitize=False, remove_hs=True)
-    reference_mol = load_first_sdf(args.reference, sanitize=False, remove_hs=True)
-    gt_mol = None
-    if args.ground_truth is not None:
-        gt_mol = load_first_sdf(args.ground_truth, sanitize=False, remove_hs=True)
+    model, info = load_diffalign_checkpoint(args.checkpoint, device=device)
+    model.eval()
+    print(f"Loaded {args.checkpoint} (target={info['prediction_target']}, steps={model.num_timesteps}, device={device})")
+
+    query_mol = query_topology(args.query)
+    reference_mol = load_first_sdf(args.reference)
     receptor_mol = prepare_receptor_mol(args.receptor)
 
     receptor_mol = crop_receptor_to_ligand_residues(
@@ -263,22 +242,20 @@ def main() -> None:
 
     reference_data = mol_to_graph_data_obj(reference_mol)
     query_data = mol_to_graph_data_obj(query_mol)
-    mean_pos = reference_data.pos.mean(dim=0)
-
-    reference_data.pos = reference_data.pos - mean_pos
-    query_data.pos = query_data.pos - mean_pos
+    mean_pos = reference_mol.GetConformer().GetPositions().mean(axis=0)
+    if not np.isfinite(mean_pos).all():
+        raise ValueError("Non-finite reference coordinates")
+    reference_data.pos -= torch.as_tensor(mean_pos, dtype=torch.float32)
     centered_receptor = shift_mol_positions(receptor_mol, mean_pos)
 
     query_batch = Batch.from_data_list([query_data.clone() for _ in range(args.num_samples)]).to(device)
     reference_batch = Batch.from_data_list([reference_data.clone() for _ in range(args.num_samples)]).to(device)
 
-    model = DiffAlign()
-    load_checkpoint(model, args.checkpoint)
-    model = model.to(device).eval()
-
     query_mols = [Chem.Mol(query_mol) for _ in range(args.num_samples)]
     pocket_mols = [Chem.Mol(centered_receptor) for _ in range(args.num_samples)]
 
+    # Model construction consumes random numbers. Start the sampling stream here.
+    torch.manual_seed(args.seed)
     with torch.no_grad():
         pos_gen, _ = model.DDPM_Sampling_Heun_UFF_vina_wo_scheduling(
             query_batch=query_batch,
@@ -297,6 +274,7 @@ def main() -> None:
             uff_inner_steps=int(args.uff_inner_steps),
             vina_guidance_scale=float(args.vina_guidance_scale),
             vina_inner_steps=int(args.vina_inner_steps),
+            vina_update_mode=args.vina_update_mode,
             guidance_order=str(args.guidance_order),
             transition_mode=str(args.transition_mode),
         )
@@ -304,44 +282,60 @@ def main() -> None:
     if pos_gen is None or pos_gen.numel() == 0 or not torch.isfinite(pos_gen).all():
         raise RuntimeError("SteerAlign sampling failed: empty or non-finite coordinates")
 
+    generated = pos_gen.detach().cpu().numpy().reshape(args.num_samples, query_data.num_nodes, 3) + mean_pos
+    poses = []
+    for pose_idx, positions in enumerate(generated, 1):
+        mol = set_rdmol_positions(query_mol, positions)
+        mol.SetIntProp("Pose_ID", pose_idx)
+        mol.SetProp("Method", "SteerAlign")
+        mol.SetProp("Checkpoint", str(args.checkpoint))
+        mol.SetProp("Prediction_Target", info["prediction_target"])
+        mol.SetIntProp("Generation_Seed", args.seed)
+        mol.SetProp("Vina_Guidance_Scale", f"{args.vina_guidance_scale:.6f}")
+        mol.SetProp("Vina_Update_Mode", args.vina_update_mode)
+        mol.SetProp("UFF_Guidance_Scale", f"{args.uff_guidance_scale:.6f}")
+        mol.SetIntProp("Use_Self_Condition", args.use_self_condition)
+        mol.SetIntProp("Use_Harmonic_Prior", args.use_harmonic_prior)
+        try:
+            ff = AllChem.UFFGetMoleculeForceField(mol)
+            if ff is not None:
+                mol.SetProp("UFF_Energy", f"{ff.CalcEnergy():.6f}")
+        except Exception as exc:
+            mol.SetProp("UFF_Energy_Error", str(exc))
+        if args.sanitize_output:
+            Chem.SanitizeMol(mol)
+        poses.append(mol)
+
+    poses = sdf_roundtrip(poses)
+    selected = rank_poses(poses, receptor_mol, device)
+    print(f"Selected pose {selected + 1} of {len(poses)}")
+    if args.ground_truth is not None:
+        gt_mol = load_first_sdf(args.ground_truth)
+        for mol in poses:
+            try:
+                rmsd = receptor_frame_rmsd(mol, gt_mol)
+            except (ValueError, RuntimeError) as exc:
+                print(f"[WARN] Cannot compare pose {mol.GetProp('Pose_ID')} to ground truth: {exc}")
+                continue
+            mol.SetProp("RMSD_to_GroundTruth", f"{rmsd:.6f}")
+            mol.SetProp("RMSD_Method", "RDKit CalcRMS, heavy atoms, receptor frame, no fitting")
+        if poses[selected].HasProp("RMSD_to_GroundTruth"):
+            print(f"Selected pose RMSD (no fitting): {poses[selected].GetProp('RMSD_to_GroundTruth')} A")
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
     out_sdf = args.out_dir / "steeralign_poses.sdf"
-    generated = (pos_gen.detach().cpu() + mean_pos).view(args.num_samples, query_data.num_nodes, 3)
-
     with Chem.SDWriter(str(out_sdf)) as writer:
-        rmsd_values = []
-        for pose_idx in range(args.num_samples):
-            mol = set_rdmol_positions(query_mol, generated[pose_idx])
-            mol.SetProp("Pose_ID", str(pose_idx + 1))
-            mol.SetProp("Method", "SteerAlign")
-            mol.SetProp("Checkpoint", str(args.checkpoint))
-            mol.SetProp("Vina_Guidance_Scale", f"{float(args.vina_guidance_scale):.6f}")
-            mol.SetProp("UFF_Guidance_Scale", f"{float(args.uff_guidance_scale):.6f}")
-            mol.SetProp("Use_Self_Condition", str(int(bool(args.use_self_condition))))
-            mol.SetProp("Use_Harmonic_Prior", str(int(bool(args.use_harmonic_prior))))
-            try:
-                ff = AllChem.UFFGetMoleculeForceField(mol)
-                if ff is not None:
-                    mol.SetProp("UFF_Energy", f"{float(ff.CalcEnergy()):.6f}")
-            except Exception:
-                pass
-            if gt_mol is not None:
-                rmsd = best_rmsd(mol, gt_mol)
-                if rmsd is not None:
-                    rmsd_values.append(rmsd)
-                    mol.SetProp("RMSD_to_GroundTruth", f"{rmsd:.6f}")
-            if bool(args.sanitize_output):
-                Chem.SanitizeMol(mol, catchErrors=True)
+        for mol in poses:
             writer.write(mol)
+    with Chem.SDWriter(str(args.out_dir / "selected.sdf")) as writer:
+        writer.write(poses[selected])
 
     shutil.copy2(args.reference, args.out_dir / "reference.sdf")
     shutil.copy2(args.receptor, args.out_dir / "receptor.pdb")
     write_pymol_script(args.out_dir)
-
     print(f"wrote {out_sdf}")
+    print(f"wrote {args.out_dir / 'selected.sdf'}")
     print(f"wrote {args.out_dir / 'view_alignment.pml'}")
-    if rmsd_values:
-        print(f"best RMSD to ground truth: {min(rmsd_values):.4f} A")
 
 
 if __name__ == "__main__":
