@@ -82,7 +82,9 @@ The default [steeralign_250.pt](checkpoints/steeralign_250.pt) contains the raw 
 
 ## Training and fine-tuning
 
-The epoch-250 training split contains 63,952 pairs. Both ligands in each pair have maximum ECFP4 Tanimoto similarity ≤ 0.4 to the evaluation ligands. The training pickle is distributed separately. Its expected filename is `data/train_data_ecfp4_le_0p4.pkl` and its SHA-256 is `06b7f6a9bce1e0841df84d357792cf7e721c613c62b0a17d77e28d5cc94cd54f`. The [earlier training data download](https://drive.google.com/file/d/1I2tNLJV9kDrTnXoDbQFFXNFshGZ2GvsO/view?usp=sharing) is for the original `train_data.pkl`. Check the hash before using any download to reproduce this split.
+[Download the training data from Google Drive](https://drive.google.com/file/d/1I2tNLJV9kDrTnXoDbQFFXNFshGZ2GvsO/view?usp=sharing) and save `train_data.pkl` in the `data/` directory for the examples below.
+
+The epoch-250 checkpoint was trained on a filtered split of 63,952 pairs. Both ligands in each pair have maximum ECFP4 Tanimoto similarity ≤ 0.4 to the evaluation ligands.
 
 Each pair contains `atom_type`, `edge_index`, `edge_type`, `pos` and the corresponding template fields with an `_r` suffix. Use a trusted pickle. The host loader accepts PyG records or dictionaries. The optional CUDA cache expects paired PyG records.
 
@@ -90,7 +92,7 @@ To train from scratch with the GPU data cache used in the original run, use the 
 
 ```bash
 python train.py \
-  --data-path data/train_data_ecfp4_le_0p4.pkl \
+  --data-path data/train_data.pkl \
   --data-on-gpu 1 --num-workers 0 --batch-size 32 \
   --iter-num 250 --save-dir checkpoints/train_runs/fresh
 ```
@@ -99,7 +101,7 @@ For a small fine-tuning check, initialize the model from the supplied weights.
 
 ```bash
 python train.py \
-  --data-path data/train_data_ecfp4_le_0p4.pkl \
+  --data-path data/train_data.pkl \
   --checkpoint checkpoints/steeralign_250.pt \
   --iter-num 1 --max-items 64 --batch-size 8 \
   --save-dir checkpoints/train_runs/check
