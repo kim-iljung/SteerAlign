@@ -47,13 +47,13 @@ python steeralign_single.py \
 
 Use a template ligand and receptor in the same coordinate frame. The runner reads the query's molecular graph from the SDF, converts it to canonical SMILES, and starts from a zero conformer. Output atom order follows the SMILES. The pocket contains whole residues within 6 Å of the template by default.
 
-For multiple samples, SteerAlign ranks the serialized poses by increasing VinaSF energy. The lowest energy wins, with ties resolved by the lowest `Pose_ID`. The SDF records `VinaSF_Energy` and `VinaSF_Rank`. With `--num-samples 1` the sole pose is selected directly. Setting both guidance scales to zero disables steering while retaining multi-pose ranking.
+For multiple samples, SteerAlign selects the pose with the lowest VinaSF energy, breaking ties by generation order. Setting both guidance scales to zero disables steering while retaining this ranking.
 
 ### Pocket-frame RMSD
 
-Add `--ground-truth path/to/query_crystal_pose.sdf` to compare the predicted poses to the same query ligand in the **same receptor frame**. If the reference structures use different frames, first superpose the receptors and apply the corresponding transform to the crystal ligand.
+Use `--ground-truth path/to/query_crystal_pose.sdf` to provide the query ligand's crystal pose in the **same receptor frame** as the predictions. If needed, superpose the receptors and apply the same transformation to the crystal pose.
 
-After selection, the runner computes symmetry-aware heavy-atom RMSD in Å using [RDKit CalcRMS](https://www.rdkit.org/docs/source/rdkit.Chem.rdMolAlign.html#rdkit.Chem.rdMolAlign.CalcRMS) on the coordinates stored in the SDF. It preserves pose translation and orientation. A 5 Å translation of an otherwise identical pose gives 5 Å RMSD. The runner prints the selected pose's RMSD and records `RMSD_to_GroundTruth` on each comparable pose. Ground truth has no role in sampling or ranking.
+After pose selection, SteerAlign computes symmetry-aware heavy-atom RMSD (Å) using [RDKit CalcRMS](https://www.rdkit.org/docs/source/rdkit.Chem.rdMolAlign.html#rdkit.Chem.rdMolAlign.CalcRMS) without fitting the ligand.
 
 ## Model and checkpoint
 
@@ -68,15 +68,13 @@ The ligand-only denoiser uses intra-graph EGNN layers, query–template cross-at
 | VinaSF update | SE(3) and torsions, scale 0.1, 8 inner steps |
 | UFF update | Ligand Cartesian coordinates, fixed pocket, scale 0.01, 16 inner steps |
 
-At each reverse step, the sampler applies VinaSF first and UFF second by default. To run UFF first, pass `--guidance-order uff_vina` to `steeralign_single.py` or run the example with a separate output directory.
+By default, VinaSF runs before UFF at each reverse step. To reverse the order, pass `--guidance-order uff_vina` to `steeralign_single.py` or run the example as follows.
 
 ```bash
 GUIDANCE_ORDER=uff_vina OUT_DIR=aligned_output/uff_vina ./run_example.sh
 ```
 
-Both orders use SE(3) rigid motion and torsions for VinaSF and Cartesian updates for UFF. Reversing the order preserves the scales and update counts above. The output SDF records the order and VinaSF mode in `Guidance_Order` and `Vina_Update_Mode`.
-
-To use Cartesian VinaSF updates in either order, set `--vina-update-mode cartesian`. For direct Python calls, the standard sequential sampler now defaults to `se3_torsion` in both orders. Advanced schedules and Tanimoto guidance still require Cartesian VinaSF updates.
+Both orders default to `se3_torsion` for VinaSF and Cartesian updates for UFF, with the same scales and step counts. Advanced schedules and Tanimoto guidance require `--vina-update-mode cartesian`.
 
 The default [steeralign_250.pt](checkpoints/steeralign_250.pt) contains the raw weights after 499,500 optimizer steps on the ECFP4 ≤ 0.4 training split. Its SHA-256 is `83c5e5fc1585bc93c6f5896ec8f039fb938c8bf8b068ecaa07c81a3ae9bd1bd1`. The loader uses the stored model settings and prediction target. It treats untagged legacy weights as delta models. Passing an alternative checkpoint keeps the current sampling settings.
 
